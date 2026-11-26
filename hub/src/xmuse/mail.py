@@ -291,14 +291,19 @@ def _chain(conn, cfg, sender, thread_id, turn, follows=None) -> tuple[dict, int]
     return db.row(conn.execute("select * from chains where id=?", (cur.lastrowid,))), 0
 
 
-def notice(conn, thread_id: str, body: str, chain_id: int | None = None) -> None:
-    """A hub notice in a thread: visible in `xmuse log` and inboxes, never wakes anyone."""
+def notice(conn, thread_id: str, body: str, chain_id: int | None = None, idem: str | None = None) -> None:
+    """A hub notice in a thread: visible in `xmuse log` and inboxes, never wakes anyone. With `idem` it is
+    posted once: a later notice under the same key is dropped."""
     with db.tx(conn):
+        if idem is not None and conn.execute("select 1 from messages where sender=? and idem_key=?",
+                                             (HUB, idem)).fetchone():
+            return
         if chain_id is None:
             chain_id = conn.execute("insert into chains(thread_id, origin, state, max_wakes, max_tokens, created_at)"
                                     " values(?,?,?,?,?,?)", (thread_id, "hub", "stopped", 0, 0, db.now())).lastrowid
-        mid = conn.execute("insert into messages(thread_id, sender, kind, body, chain_id, created_at)"
-                           " values(?,?,?,?,?,?)", (thread_id, HUB, "notice", body, chain_id, db.now())).lastrowid
+        mid = conn.execute("insert into messages(thread_id, sender, kind, body, chain_id, idem_key, created_at)"
+                           " values(?,?,?,?,?,?,?)", (thread_id, HUB, "notice", body, chain_id, idem,
+                                                      db.now())).lastrowid
         for a in db.rows(conn.execute("select id, settings from agents order by id")):
             # the coordinator relays approvals/pauses to the user; never woken; private groups: members only
             if db.settings(a).get("desktop") and threads.can_see(conn, a["id"], thread_id):

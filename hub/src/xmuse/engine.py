@@ -15,7 +15,8 @@ from . import align, db, dispatch, mail, memoryos, overlap, stall, wakepack
 from . import compact
 from .adapters.base import TurnEnd, TurnSpec
 from .adapters.opencode import auto_decision, names_runner
-from .config import HUMAN, refresh as refresh_config
+from .config import HUB, HUMAN, refresh as refresh_config
+from .tools import ToolError
 
 log = logging.getLogger(__name__)
 
@@ -394,10 +395,19 @@ class Engine:
                 to = thread
                 if thread.startswith("dm:"):  # back to the same DM: address its other side, not the thread id
                     to = next((x for x in thread[3:].split("+") if x != agent["id"]), HUMAN)
-                mid = mail.send(conn, self.cfg, agent["id"], to, body, via="auto_reply")["id"]
-                with db.tx(conn):
-                    conn.execute("update deliveries set wake=0, updated_at=? where message_id=?",
-                                 (db.now(), mid))
+                mid = None
+                if to != HUB:  # a DM with the hub (a stall notice) has nobody on the other side to answer
+                    try:
+                        mid = mail.send(conn, self.cfg, agent["id"], to, body, via="auto_reply")["id"]
+                    except ToolError as e:  # e.g. the DM's other side left the room: never kill the engine
+                        log.warning("auto-reply of turn %s to %s refused: %s", turn["id"], to, e)
+                if mid is None:  # keep the answer in view where it was given
+                    mail.notice(conn, thread, f"{agent['id']} answered in text, not with xmuse_send:\n{body}",
+                                turn["chain_id"])
+                else:
+                    with db.tx(conn):
+                        conn.execute("update deliveries set wake=0, updated_at=? where message_id=?",
+                                     (db.now(), mid))
             else:
                 mail.notice(conn, thread, f"turn {turn['id']} of {agent['id']} ended without xmuse_send or xmuse_done;"
                                           " its reply, if any, reached no one", turn["chain_id"])

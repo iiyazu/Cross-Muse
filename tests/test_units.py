@@ -250,3 +250,20 @@ def test_chat_wake_over_50k_warns_but_code_wake_does_not(make, caplog):
         h.wait_quiet()
     assert h.turns()[1]["mode"] == "code" and h.turns()[1]["state"] == "succeeded"
     assert not [r for r in caplog.records if "wake over" in r.getMessage()]
+
+
+def test_transcript_reply_is_the_last_text_of_the_turn(tmp_path):
+    from xmuse.adapters.claude import transcript_reply
+    p = tmp_path / "t.jsonl"
+    old, new = "2020-01-01T00:00:00.000Z", "2030-01-01T00:00:00.500Z"
+    rows = [("assistant", old, [{"type": "text", "text": "before the turn"}]),
+            ("assistant", new, [{"type": "text", "text": "first"}]),
+            ("assistant", new, [{"type": "tool_use", "name": "Bash", "input": {}}]),
+            ("user", new, [{"type": "text", "text": "a tool result"}]),
+            ("assistant", new, [{"type": "text", "text": "the "}, {"type": "text", "text": "answer"}]),
+            ("assistant", new, [{"type": "text", "text": "  "}])]
+    with p.open("w", encoding="utf-8") as f:
+        for typ, ts, content in rows:
+            f.write(json.dumps({"type": typ, "timestamp": ts, "message": {"content": content}}) + "\n")
+    assert transcript_reply(p, since=time.time()) == "the answer"
+    assert transcript_reply(p, since=4102444800 + 10) is None  # nothing after 2100

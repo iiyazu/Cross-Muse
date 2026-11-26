@@ -507,7 +507,9 @@ class OpenCodePrompt:
                     self.turns.pop(sid, None)
                 t.log.close()
                 err = json.dumps(d.get("error"))[:300] if d.get("error") else None
-                self.sink.turn_ended(TurnEnd(t.spec.turn_id, END[typ], sid, t.usage, err, reply=t.reply))
+                # an interrupted turn may stop mid-block: its partial text is still the last thing it said
+                self.sink.turn_ended(TurnEnd(t.spec.turn_id, END[typ], sid, t.usage, err,
+                                             reply=t.reply or t.partial or None))
             elif was_human:
                 self.sink.kick()
 

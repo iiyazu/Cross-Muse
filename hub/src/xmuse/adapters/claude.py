@@ -134,6 +134,22 @@ def transcript_usage(path: Path, after_uuid: str | None = None, since: float = 0
     return u
 
 
+def transcript_reply(path: Path, since: float = 0) -> str | None:
+    """The last assistant text of an interactive (channel) turn, read from the transcript (H13)."""
+    reply = None
+    for line in path.open(encoding="utf-8"):
+        o = json.loads(line)
+        ts = o.get("timestamp")
+        if o.get("type") != "assistant" or not ts or _epoch(ts) < since:
+            continue
+        content = (o.get("message") or {}).get("content") or []
+        text = content if isinstance(content, str) else "".join(
+            c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+        if text.strip():
+            reply = text
+    return reply
+
+
 def _epoch(ts: str) -> float:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
@@ -421,9 +437,10 @@ class ClaudeChannel:
             return False
         path = Path(transcript_path) if transcript_path else transcript(t["cwd"], session)
         read = lambda: transcript_usage(path, since=t["since"] - 1) if path.exists() else Usage()  # noqa: E731
+        said = lambda: transcript_reply(path, since=t["since"] - 1) if path.exists() else None  # noqa: E731
         usage = read()
         if usage.calls:
-            self.sink.turn_ended(TurnEnd(t["turn_id"], "succeeded", session, usage))
+            self.sink.turn_ended(TurnEnd(t["turn_id"], "succeeded", session, usage, reply=said()))
             return True
 
         def settle(usage=usage):
@@ -434,7 +451,7 @@ class ClaudeChannel:
                     break
                 time.sleep(0.1)
                 usage = read()
-            self.sink.turn_ended(TurnEnd(t["turn_id"], "succeeded", session, usage))
+            self.sink.turn_ended(TurnEnd(t["turn_id"], "succeeded", session, usage, reply=said()))
         threading.Thread(target=settle, daemon=True).start()
         return True
 
