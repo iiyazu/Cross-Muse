@@ -37,6 +37,7 @@ class Call:
     exit: int | None = None  # None: the log states no exit code
     failed: bool = False     # the tool itself reported an error
     output: str = ""
+    partial: bool = False    # the log holds only part of the output, or none of it (T3 withholds or truncates it)
 
 
 # ---- reading a turn's log -------------------------------------------------------------------------------------
@@ -162,6 +163,34 @@ def dsh(lines) -> list[Call] | None:
     return calls if n else None
 
 
+def t3_bridge(lines) -> list[Call] | None:
+    """`xmuse-bridge.ts` JSONL stream: `run_started` / `turn_item` events flushed while the turn runs. T3's thread
+    projection withholds command output; the bridge fetches it per item, and says so when it could not
+    (`outputOmitted`) or when T3 cut it (`outputTruncated`: T3 keeps the head, so a summary line at the end is lost)."""
+    calls, n = [], 0
+    for o in _objs(lines):
+        n += 1
+        if o.get("event") != "turn_item":
+            continue
+        it = o.get("item") or {}
+        typ, st = it.get("type"), it.get("status")
+        if typ == "command_execution":
+            cmd, out = str(it.get("input") or ""), str(it.get("output") or "")
+            code = it.get("exitCode") if isinstance(it.get("exitCode"), int) and not isinstance(it.get("exitCode"), bool) \
+                else _exit_in(out)
+            failed = st != "completed" or bool(it.get("outputIndicatesFailure"))
+            partial = bool(it.get("outputTruncated")) or (not out and bool(it.get("outputOmitted")))
+            calls.append(Call("shell", cmd, exit=code, failed=failed, output=out, partial=partial))
+        elif typ == "file_change":
+            failed = st != "completed"
+            changes = [c for c in (it.get("changes") or []) if isinstance(c, dict) and isinstance(c.get("path"), str)]
+            if changes:
+                calls.extend(Call("write", c["path"], failed=failed) for c in changes)
+            elif isinstance(it.get("fileName"), str) and it["fileName"]:
+                calls.append(Call("write", it["fileName"], failed=failed))
+    return calls if n else None
+
+
 def _state_dir(conn) -> Path | None:
     f = next((r[2] for r in conn.execute("pragma database_list") if r[1] == "main"), "")
     return Path(f).parent if f else None
@@ -179,7 +208,7 @@ def calls_of(conn, turn: dict | None) -> list[Call] | None:
                 return None
             with f.open(encoding="utf-8", errors="replace") as fh:
                 return claude(fh, turn["started_at"] - 1)
-        parse = {"claude_resume": claude, "opencode": opencode, "dsh": dsh}.get(turn["adapter"])
+        parse = {"claude_resume": claude, "opencode": opencode, "dsh": dsh, "t3_bridge": t3_bridge}.get(turn["adapter"])
         state = _state_dir(conn)
         f = state and state / "runs" / f"turn-{turn['id']}.jsonl"
         if parse is None or not f or not f.exists():
@@ -248,6 +277,8 @@ def _mismatch(c: Call, it: dict) -> str | None:
             return f"{shown} but the tool reported an error"
         if c.exit is None and _FAIL_OUT.search(_ZERO_OUT.sub("", c.output)):
             return f"{shown} but its output shows failures"
+        if c.exit is None and c.partial:
+            return f"{shown} but its exit code is unknown and its output is missing or truncated"
     elif c.exit == 0 and not c.failed:
         return f"{shown} but exited 0"
     return None
@@ -335,6 +366,44 @@ def review_body(conn, agent_id: str, message_id: int, summary: str) -> str:
     return "\n".join(lines)
 
 
+def _already_reviewed(conn, agent_id: str, reviewer: str, message_id: int) -> bool:
+    """True only when `reviewer` explicitly accepted this chain (latest non-notice message is a done ending with
+    `next: none`) AND every turn of `agent_id` since that acceptance has a readable log with no write/shell calls."""
+    row = conn.execute("select chain_id, turn_id from messages where id=?", (message_id,)).fetchone()
+    if not row or row[0] is None:
+        return False
+    chain_id, turn_id = row[0], row[1]
+    rev = conn.execute(
+        "select id, kind, body, created_at, turn_id from messages where chain_id=? and sender=? and kind!='notice'"
+        " and id<? order by id desc limit 1", (chain_id, reviewer, message_id)).fetchone()
+    if rev is None or rev[1] != "done" or not str(rev[2] or "").rstrip().endswith("\nnext: none"):
+        return False  # reviewer has not explicitly accepted with done(next=none)
+    if any(e.get("kind") == "diff" for e in items(conn, message_id)):
+        return False  # the agent reports new file changes to review
+    rev_turn_id = rev[4]
+    if rev_turn_id is not None:
+        turns = db.rows(conn.execute(
+            "select * from turns where agent_id=? and chain_id=? and (id=? or id>?)"
+            " order by id", (agent_id, chain_id, turn_id or -1, rev_turn_id)))
+    else:
+        turns = db.rows(conn.execute(
+            "select * from turns where agent_id=? and chain_id=? and (id=? or started_at>?)"
+            " order by id", (agent_id, chain_id, turn_id or -1, rev[3])))
+    if turn_id and not any(t["id"] == turn_id for t in turns):
+        t = db.row(conn.execute("select * from turns where id=?", (turn_id,)))
+        if t:
+            turns.append(t)
+    if not turns:
+        return False  # no turn record to verify against: err toward re-review
+    for t in turns:
+        calls = calls_of(conn, t)
+        if calls is None:
+            return False  # unreadable/missing turn log (e.g. foreground member): cannot prove no changes
+        if any(c.kind in ("write", "shell") and not c.failed for c in calls):
+            return False  # write or shell command ran after reviewer accepted: re-review
+    return True
+
+
 def request_review(conn, cfg: dict, agent_id: str, message_id: int, summary: str, nxt: str) -> str | None:
     """Review gate: when `agent_id` ends a task (next none) and the room has a reviewer who is not the agent, hand the
     work to that reviewer instead of ending the chain. Returns the reviewer's id, or None when the gate stays shut.
@@ -345,7 +414,7 @@ def request_review(conn, cfg: dict, agent_id: str, message_id: int, summary: str
     if me is None or (me[0] or "").strip().lower() == "reviewer":
         return None  # the reviewer's own done ends the chain
     reviewer = reviewer_for(conn, agent_id)
-    if reviewer is None:
+    if reviewer is None or _already_reviewed(conn, agent_id, reviewer, message_id):
         return None
     from . import mail
     st, problems = status(conn, message_id)

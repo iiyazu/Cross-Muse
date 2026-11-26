@@ -1,0 +1,438 @@
+"""T3 Code as the executor (form 1b): one wake of a member becomes one T3 run.
+
+The hub keeps scheduling. T3 runs the vendor (Claude Code, Antigravity, Codex, ...) through its own adapters, with
+its T3 MCP and orchestration instructions turned off (`T3CODE_CONFIGURE_MCP=0` on the T3 server), and the member
+reaches xmuse through project-level MCP config that write_config leaves in its directory. A small bridge script
+inside a T3 checkout (`xmuse-bridge.ts`) speaks the WS RPC T3's own clients use; this adapter runs it once per turn.
+
+- Member model: "<T3 provider instance>/<model>", e.g. "claudeAgent/claude-haiku-5-5", "antigravity/gemini-3.8-flash".
+- Session: the T3 thread id. Room binding gives each (member, xmuse thread) its own, as for every other vendor.
+- Ids come from the hub's turn and the room: a new session's thread is "xmuse-<uid>-<agent>-t<turn>", the run's
+  command "xmuse:<uid>:turn:<turn>" and its message "xmuse-<uid>-turn-<turn>", where <uid> is the room's random
+  prefix (room_uid). T3's command and thread ids are unique across the whole T3 server, it deduplicates by command
+  id and drops a reused id with other content silently (probe 2026-11-26): without the prefix a second room, or this
+  room recreated, would reuse "turn 1". A retried turn lands on the same thread and run.
+- A run that may have outlived its turn (hub timeout, a bridge that failed after sending, a hub restart) is
+  force-stopped in T3, so no run keeps working, and speaking as the member, without a turn.
+- The watermark follows the vendor session inside the T3 thread: when T3 reports a different native session for
+  the thread, the next wake sends the full snapshot again (sink.compacted).
+
+Configuration (config.json "t3"): port, token_file (a T3 bearer token with orchestration:read/operate scopes,
+from `t3 auth session issue`), bridge (path to xmuse-bridge.ts in the T3 checkout), node (a Node new enough
+for that checkout), runtime_mode (T3 runtime mode for new threads, default "full-access"), timeout (s).
+"""
+import json
+import logging
+import os
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .. import db
+from ..config import SHIM
+from .base import Presence, TurnEnd, TurnSpec, Usage
+
+log = logging.getLogger(__name__)
+
+TERMINAL_FRESH = ("Failed to load orchestration V2 thread", "Thread not found")
+RUNTIME_MODES = ("full-access", "approval-required", "auto-accept-edits", "auto")
+APPROVAL_DECISIONS = {"once": "accept", "always": "acceptAlways", "reject": "decline"}
+
+
+class ApprovalGoneError(Exception):
+    """Raised when T3 reports a runtime approval request is no longer pending (resolved/expired/cancelled)."""
+
+
+def room_uid(state: Path) -> str:
+    """Stable random prefix per xmuse state dir so two rooms (or a recreated room) sharing one T3 server
+    never collide on T3's globally-unique command_id or thread_id."""
+    p = state / "t3_room_uid"
+    try:
+        val = p.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    except OSError:
+        pass
+    val = secrets.token_hex(4)
+    state.mkdir(parents=True, exist_ok=True)
+    try:
+        with os.fdopen(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+            f.write(val + "\n")
+        return val
+    except FileExistsError:
+        return p.read_text(encoding="utf-8").strip() or val
+
+
+def settings(cfg: dict) -> dict:
+    t = dict(cfg.get("t3") or {})
+    t.setdefault("port", 47731)
+    t.setdefault("runtime_mode", "full-access")
+    t.setdefault("timeout", cfg.get("turn_timeout", 1800))
+    t.setdefault("node", "node")
+    return t
+
+
+def split_model(model: str) -> tuple[str, str]:
+    """"claudeAgent/claude-haiku-5-5" -> ("claudeAgent", "claude-haiku-5-5")."""
+    instance, _, slug = (model or "").partition("/")
+    if not instance or not slug:
+        raise ValueError(f"a t3 member's model is <T3 provider instance>/<model>, got {model!r}")
+    return instance, slug
+
+
+def usage_of(result: dict, slug: str) -> Usage:
+    t = result.get("turnTokenUsage") or {}
+    total = result.get("tokenUsage") or {}
+    ctx = result.get("contextUsage") or {}
+    cached, created = int(t.get("cachedInputTokens") or 0), int(t.get("cacheCreationTokens") or 0)
+    inp = int(t.get("inputTokens") or total.get("inputTokens") or 0)
+    # turnTokenUsage.inputTokens sums every model call in the turn (not context window occupancy), so never fall back
+    # to it for context when tokenUsage / contextUsage is absent (e.g. Antigravity ACP).
+    context = int(total.get("usedTokens") or ctx.get("usedTokens") or total.get("inputTokens") or 0)
+    return Usage(input=max(inp - cached - created, 0), cache_read=cached, cache_write=created,
+                 output=int(t.get("outputTokens") or total.get("outputTokens") or 0),
+                 context=context, calls=1 if (inp or t) else 0,
+                 mode="code" if (result.get("commands") or result.get("fileChanges")) else "chat", model=slug)
+
+
+def _thread_id(state: Path, spec: TurnSpec) -> str:
+    return spec.session or f"xmuse-{room_uid(state)}-{spec.agent['id']}-t{spec.turn_id}"
+
+
+class T3Headless:
+    name = "t3_bridge"
+
+    def __init__(self, sink, state: Path, cfg: dict):
+        self.sink, self.state, self.cfg = sink, state, cfg
+        self.runs: dict[int, dict] = {}
+        self.native: dict[str, str] = {}  # T3 thread -> vendor session last seen in it
+
+    def stop_thread(self, thread_id: str, timeout: float = 15) -> dict:
+        t = settings(self.cfg)
+        if not thread_id or not t.get("bridge") or not t.get("token_file"):
+            return {"ok": False, "error": "t3 stop not configured"}
+        try:
+            return self.bridge({"action": "stop", "port": t["port"], "tokenFile": str(t["token_file"]),
+                                "threadId": thread_id}, timeout)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    def bridge(self, request: dict, timeout: float, st: dict | None = None, log_path: Path | None = None,
+               turn_id: int | None = None, agent_id: str | None = None) -> dict:
+        t = settings(self.cfg)
+        if not t.get("bridge"):
+            return {"ok": False, "error": "t3.bridge is not configured in config.json"}
+        if st is not None and st["stop"].is_set():
+            return {"ok": False, "threadId": st.get("thread"), "error": "interrupted before start"}
+        argv = [str(t["node"]), str(t["bridge"])]
+        p = subprocess.Popen(argv, cwd=str(Path(t["bridge"]).parent.parent), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                             errors="replace", bufsize=1)
+        if st is not None:
+            st["p"] = p
+            if st["stop"].is_set() and p.poll() is None:
+                p.kill()
+        err_chunks: list[str] = []
+
+        def _read_err() -> None:
+            if p.stderr is not None:
+                err_chunks.append(p.stderr.read())
+
+        err_thread = threading.Thread(target=_read_err, daemon=True)
+        err_thread.start()
+        timed_out = threading.Event()
+
+        def _kill_timeout() -> None:
+            timed_out.set()
+            if p.poll() is None:
+                p.kill()
+
+        timer = threading.Timer(timeout, _kill_timeout)
+        timer.daemon = True
+        timer.start()
+        out_lines: list[str] = []
+        result: dict | None = None
+        tools = 0
+        lf = None
+        try:
+            assert p.stdin is not None and p.stdout is not None
+            try:
+                p.stdin.write(json.dumps(request))
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+            if log_path is not None:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                lf = log_path.open("w", encoding="utf-8")
+            for raw in p.stdout:
+                out_lines.append(raw)
+                if lf is not None:
+                    lf.write(raw)
+                    lf.flush()
+                s = raw.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if "event" in obj:
+                    ev = obj["event"]
+                    if ev == "run_started" and st is not None:
+                        if obj.get("threadId"):
+                            st["thread"] = str(obj["threadId"])
+                        st["started"] = True
+                    elif ev == "turn_item" and turn_id is not None and hasattr(self.sink, "progress"):
+                        tools += 1
+                        it = obj.get("item") or {}
+                        self.sink.progress(turn_id, {"tools": tools, "last_tool": str(it.get("type") or "")})
+                    elif ev == "approval_request" and obj.get("requestId") and hasattr(self.sink, "approval"):
+                        resources = [x for x in (obj.get("prompt"), obj.get("reason")) if x]
+                        self.sink.approval(agent_id, obj.get("threadId") or (st or {}).get("thread") or "",
+                                           {"id": str(obj["requestId"]),
+                                            "action": str(obj.get("kind") or "approval"),
+                                            "resources": resources})
+                    elif ev == "approval_resolved" and obj.get("requestId") and hasattr(self.sink, "approval_resolved"):
+                        self.sink.approval_resolved(str(obj["requestId"]),
+                                                    str(obj.get("decision") or obj.get("status") or "resolved"))
+                else:
+                    result = obj
+            p.wait()
+            err_thread.join(timeout=2)
+            err = "".join(err_chunks)
+            if lf is not None and err.strip():
+                lf.write("\n--- stderr\n" + err)
+                lf.flush()
+        finally:
+            timer.cancel()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+            if lf is not None:
+                lf.close()
+        if timed_out.is_set():
+            tid = (st or {}).get("thread")
+            stopped = False
+            if tid and request.get("action") != "stop":
+                stopped = bool(self.stop_thread(tid, timeout=15).get("ok"))
+            # bind the session only to a thread T3 is known to hold: a run_started was seen
+            return {"ok": False, "threadId": tid if (st or {}).get("started") else None, "stopped": stopped,
+                    "error": f"bridge did not finish within {int(timeout)}s (killed)"}
+        if result is None:
+            err = "".join(err_chunks)
+            return {"ok": False, "error": f"bridge exit {p.returncode}: {(err or ''.join(out_lines)).strip()[-300:]}"}
+        return result
+
+    def request(self, spec: TurnSpec) -> dict:
+        t = settings(self.cfg)
+        if not t.get("token_file"):
+            raise ValueError("t3.token_file is not configured in config.json")
+        uid = room_uid(self.state)
+        instance, slug = split_model(spec.agent["model"])
+        return {"port": t["port"], "tokenFile": str(t["token_file"]), "workspace": str(spec.cwd),
+                "threadId": spec.session, "threadIdForNew": f"xmuse-{uid}-{spec.agent['id']}-t{spec.turn_id}",
+                "instanceId": instance, "model": slug, "runtimeMode": t["runtime_mode"],
+                "title": f"xmuse {spec.agent['id']}", "commandId": f"xmuse:{uid}:turn:{spec.turn_id}",
+                "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"])}
+
+    def start(self, spec: TurnSpec) -> dict:
+        # Track the deterministic thread id even on a member's first turn so interrupt() can forceStopThread in T3.
+        st = self.runs[spec.turn_id] = {"stop": threading.Event(), "thread": _thread_id(self.state, spec),
+                                        "started": False}
+        threading.Thread(target=self._turn, args=(spec, st), daemon=True).start()
+        return {"handle": spec.session}
+
+    def _turn(self, spec: TurnSpec, st: dict) -> None:
+        slug = (spec.agent.get("model") or "").partition("/")[2] or str(spec.agent.get("model") or "")
+        end: TurnEnd | None = None
+        try:
+            try:
+                req = self.request(spec)
+                res = self.bridge(req, req["timeoutSec"] + 60, st, spec.run_log, spec.turn_id, spec.agent["id"])
+            except Exception as e:  # noqa: BLE001 - a bridge that cannot start still ends the turn
+                res = {"ok": False, "error": f"bridge failed: {e}"}
+            self.runs.pop(spec.turn_id, None)
+            thread = res.get("threadId") or (st.get("thread") if st.get("started") else None) or spec.session
+            usage = usage_of(res, slug) if res.get("ok") else Usage(model=slug)
+            native = res.get("nativeId")
+            compacted = bool(res.get("compacted"))
+            if thread and native:
+                seen = self.native.get(thread)
+                self.native[thread] = native
+                if seen is not None and seen != native:  # T3 moved the thread to another vendor session
+                    compacted = True
+            if thread and compacted:
+                self.sink.compacted(thread)
+            reply = res.get("reply")
+            if st["stop"].is_set():
+                end = TurnEnd(spec.turn_id, "interrupted", thread, usage, "interrupted by hub", reply=reply)
+            elif not res.get("ok"):
+                err = res.get("error") or "bridge failed"
+                fresh = spec.session is not None and any(s in err for s in TERMINAL_FRESH)
+                if res.get("sent") and not res.get("stopped") and not fresh:
+                    # the launch or dispatch went out and the bridge could not stop it (e.g. its socket dropped):
+                    # stop it over a fresh connection, or the run keeps working without a turn
+                    target = res.get("threadId") or st.get("thread")
+                    if target:
+                        self.stop_thread(target)
+                end = TurnEnd(spec.turn_id, "failed", None if fresh else thread, usage, err,
+                              requeue="fresh" if fresh else None)
+            elif res.get("status") == "succeeded":
+                end = TurnEnd(spec.turn_id, "succeeded", thread, usage, reply=reply)
+            else:
+                detail = f": {res['runError']}" if res.get("runError") else ""
+                end = TurnEnd(spec.turn_id, res.get("status") or "failed", thread, usage,
+                              f"T3 run {res.get('runStatus')}{detail}", reply=reply)
+        except Exception as e:  # noqa: BLE001 - never leave a turn stuck in running
+            self.runs.pop(spec.turn_id, None)
+            end = TurnEnd(spec.turn_id, "failed", spec.session, Usage(model=slug), f"t3 turn finalization error: {e}")
+        self.sink.turn_ended(end)
+
+    def interrupt(self, turn_id: int) -> threading.Thread | None:
+        """Stop the turn: kill its bridge and force-stop its T3 thread in the background. Returns that background
+        thread (close() joins them)."""
+        st = self.runs.get(turn_id)
+        if not st:
+            return None
+        st["stop"].set()
+        stopper = None
+        if st.get("thread"):
+            stopper = threading.Thread(target=self.stop_thread, args=(st["thread"], 15), daemon=True)
+            stopper.start()
+        p = st.get("p")
+        if p is not None and p.poll() is None:
+            p.kill()
+        return stopper
+
+
+def _merge_json(path: Path, update) -> None:
+    data = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        except ValueError:
+            data = {}
+    update(data)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+class T3Driver:
+    vendor = "t3"
+    push = None  # people use the T3 client on the thread itself; the hub does not push into it
+
+    def __init__(self, sink, state: Path, cfg: dict):
+        self.state, self.cfg = state, cfg
+        self.headless = T3Headless(sink, state, cfg)
+
+    def presence(self, agent: dict, session: str | None) -> Presence:
+        return Presence("free", False, False)
+
+    def precheck(self, agent: dict, ws: Path) -> str | None:
+        t = settings(self.cfg)
+        try:
+            split_model(agent["model"])
+        except ValueError as e:
+            return str(e)
+        if t.get("runtime_mode") not in RUNTIME_MODES:
+            return f"t3.runtime_mode must be one of {', '.join(RUNTIME_MODES)} (got {t.get('runtime_mode')!r})"
+        raw_node = str(t.get("node") or "node")
+        if not (Path(raw_node).is_file() or shutil.which(raw_node)):
+            return f"t3.node not found ({raw_node!r})"
+        for key in ("bridge", "token_file"):
+            if not t.get(key) or not Path(t[key]).exists():
+                return f"t3.{key} is not set or does not exist ({t.get(key)!r})"
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{t['port']}/", timeout=5):
+                pass
+        except urllib.error.HTTPError:
+            pass  # any HTTP answer means the server is up (no web bundle answers 503)
+        except Exception as e:  # noqa: BLE001
+            return f"T3 server not reachable on 127.0.0.1:{t['port']}: {e}"
+        return None
+
+    def approve(self, session: str, request_id: str, decision: str, agent_id: str | None = None) -> None:
+        mapped = APPROVAL_DECISIONS.get(decision)
+        if not mapped:
+            raise ValueError(f"decision must be one of {', '.join(APPROVAL_DECISIONS)}, got {decision!r}")
+        t = settings(self.cfg)
+        if not t.get("bridge") or not t.get("token_file"):
+            raise ConnectionError("t3.bridge or t3.token_file is not configured")
+        uid = room_uid(self.state)
+        res = self.headless.bridge({
+            "action": "approve", "port": t["port"], "tokenFile": str(t["token_file"]),
+            "threadId": session, "requestId": request_id, "decision": mapped,
+            "commandId": f"xmuse:{uid}:approve:{request_id}:{mapped}",
+        }, timeout=30)
+        if res.get("ok"):
+            return
+        err = str(res.get("error") or "T3 approval failed")
+        low = err.lower()
+        if any(s in low for s in ("unreachable", "econnrefused", "connection refused")):
+            raise ConnectionError(err)
+        if any(s in low for s in ("not found", "already", "resolved", "expired", "cancelled", "canceled", "no pending")):
+            raise ApprovalGoneError(err)
+        raise RuntimeError(err)
+
+    def recover_turn(self, turn: dict, vendor_session: str | None) -> str | None:
+        """Hub restart recovery: stop the T3 run a turn left running when the hub went down. Returns the thread it
+        stopped (its pending approvals died with the run), None when the stop did not go through."""
+        uid = room_uid(self.state)
+        tid = vendor_session or f"xmuse-{uid}-{turn['agent_id']}-t{turn['id']}"
+        return tid if self.headless.stop_thread(tid, timeout=10).get("ok") else None
+
+    def on_hook(self, agent: dict, event: str, payload: dict) -> bool:
+        return False
+
+    @staticmethod
+    def write_config(ws: Path, agent: dict, state: Path) -> list[Path]:
+        """MCP only: T3 answers permission requests itself, and xmuse's vendor hooks would fire inside T3's
+        sessions and read as a person at the keyboard. Claude reads the project .mcp.json (the Agent SDK loads
+        every settings source when T3 sets none); Antigravity reads project plugins even under T3's private
+        GEMINI_HOME; Codex keeps the user's CODEX_HOME, so its config is left to the user."""
+        ws = Path(db.settings(agent).get("cwd") or ws)
+        instance = (agent.get("model") or "").partition("/")[0]
+        server = {"command": "node", "args": [str(SHIM)],
+                  "env": {"XMUSE_STATE": str(state), "XMUSE_AGENT": agent["id"]}}
+        out: list[Path] = []
+        if instance.startswith("claude"):
+            _merge_json(ws / ".mcp.json", lambda d: d.setdefault("mcpServers", {}).__setitem__("xmuse", server))
+            (ws / ".claude").mkdir(exist_ok=True)
+
+            def allow(d):
+                servers = [x for x in (d.get("enabledMcpjsonServers") or []) if x != "xmuse"]
+                d["enabledMcpjsonServers"] = servers + ["xmuse"]
+                rules = d.setdefault("permissions", {}).setdefault("allow", [])
+                if "mcp__xmuse__*" not in rules:
+                    rules.append("mcp__xmuse__*")
+            _merge_json(ws / ".claude" / "settings.json", allow)
+            out += [ws / ".mcp.json", ws / ".claude" / "settings.json"]
+        elif instance.startswith("antigravity"):
+            plug = ws / ".agents" / "plugins" / "xmuse"
+            plug.mkdir(parents=True, exist_ok=True)
+            (plug / "plugin.json").write_text(json.dumps({"name": "xmuse"}, indent=2) + "\n", encoding="utf-8")
+            (plug / "mcp_config.json").write_text(json.dumps({"mcpServers": {"xmuse": server}}, indent=2) + "\n",
+                                                  encoding="utf-8")
+            out += [plug / "plugin.json", plug / "mcp_config.json"]
+        else:
+            log.warning("t3 member %s on instance %r: no project-level MCP config written; add the xmuse shim to "
+                        "that provider's own config", agent["id"], instance)
+        return out
+
+    def attach_command(self, agent: dict, session: str | None) -> str:
+        port = settings(self.cfg)["port"]
+        return (f"open the member's T3 thread{' ' + session if session else ''} in a T3 client connected to "
+                f"127.0.0.1:{port}")
+
+    def close(self) -> None:
+        """Hub shutdown: stop every running T3 run, all at once, waiting at most 10 s in total."""
+        stoppers = [s for s in (self.headless.interrupt(t) for t in list(self.headless.runs)) if s is not None]
+        deadline = time.monotonic() + 10
+        for s in stoppers:
+            s.join(timeout=max(0.0, deadline - time.monotonic()))

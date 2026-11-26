@@ -215,11 +215,13 @@ def workspace(state: Path) -> list[Check]:
     finally:
         conn.close()
     if not agents:
-        out.append(Check("warn", "agents", "none yet", f"xmuse --ws {ws} agent add <id> --vendor claude|opencode|dsh"))
+        out.append(Check("warn", "agents", "none yet", f"xmuse --ws {ws} agent add <id> --vendor claude|opencode|dsh|agy|t3"))
     else:
         out.append(_instances(ws, agents))
     for a in agents:
         out += _agent_files(ws, state, a)
+    if any(a["vendor"] == "t3" for a in agents) or cfg.get("t3"):
+        out += t3_checks(cfg, agents)
     if any(a["vendor"] == "dsh" for a in agents) and not _dsh_ws_ok(ws):
         out.append(Check("warn", "dsh workspace", f"{ws} is not on a Windows drive: dsh cannot write there",
                          "move the workspace under /mnt/<drive>/ (dsh members need it)"))
@@ -239,7 +241,8 @@ def _bundle_state(state: Path) -> str:
 def _agent_files(ws: Path, state: Path, a: dict) -> list[Check]:
     fix = f"xmuse --ws {ws} agent add {a['id']} --vendor {a['vendor']}" + (
         " --desktop" if db.polled(a) else "") + (
-        f" --cwd {db.settings(a)['cwd']}" if a["vendor"] == "claude" and db.settings(a).get("cwd") else "") + (
+        f" --model {a['model']}" if a["vendor"] == "t3" and a.get("model") else "") + (
+        f" --cwd {db.settings(a)['cwd']}" if a["vendor"] in ("claude", "t3") and db.settings(a).get("cwd") else "") + (
         f" --effort {db.settings(a)['effort']}" if a["vendor"] == "claude" and db.settings(a).get("effort") else "")
     if a["vendor"] == "claude":
         d = db.workdir(a, ws)  # the member's own directory (agent add --cwd), else the workspace root
@@ -261,6 +264,59 @@ def _agent_files(ws: Path, state: Path, a: dict) -> list[Check]:
         return [Check("FAIL" if problems else "ok", f"agent {a['id']}",
                       "; ".join(problems) if problems else f"claude: .mcp.json and hooks current{where}",
                       fix if problems else "")]
+    if a["vendor"] == "t3":
+        from .adapters import t3
+        try:
+            instance, slug = t3.split_model(a.get("model") or "")
+        except ValueError as e:
+            return [Check("FAIL", f"agent {a['id']}", f"t3: {e}",
+                          f"xmuse --ws {ws} agent add {a['id']} --vendor t3 --model <instance>/<model>")]
+        d = db.workdir(a, ws)
+        if not d.is_dir():
+            return [Check("FAIL", f"agent {a['id']}", f"member directory {d} does not exist", fix)]
+        where = f" in {d}" if d != ws else ""
+        if instance.startswith("claude"):
+            mcp = d / ".mcp.json"
+            try:
+                srv = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]["xmuse"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return [Check("FAIL", f"agent {a['id']}", f"t3 ({instance}/{slug}): {mcp} has no xmuse server", fix)]
+            flat = " ".join(_strings(srv))
+            problems = [p for p, bad in ((f"not this agent ({a['id']})", f"XMUSE_AGENT={a['id']}" not in flat
+                                          and srv.get("env", {}).get("XMUSE_AGENT") != a["id"]),
+                                         ("points at another state dir", str(state) not in flat),
+                                         ("shim path is not this checkout's", str(config.SHIM) not in flat)) if bad]
+            try:
+                cs = json.loads((d / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                enabled = bool(cs.get("enableAllProjectMcpServers")) or "xmuse" in (cs.get("enabledMcpjsonServers") or [])
+                if not enabled:
+                    problems.append(".claude/settings.json missing enabledMcpjsonServers ['xmuse']")
+                if "mcp__xmuse__*" not in (cs.get("permissions") or {}).get("allow", []):
+                    problems.append(".claude/settings.json missing mcp__xmuse__* allow rule")
+            except (OSError, ValueError, TypeError, AttributeError):
+                problems.append(".claude/settings.json missing or unreadable")
+            return [Check("FAIL" if problems else "ok", f"agent {a['id']}",
+                          f"t3 ({instance}/{slug}): " + ("; ".join(problems) if problems else
+                                                         f".mcp.json and settings current{where}"),
+                          fix if problems else "")]
+        if instance.startswith("antigravity"):
+            plug = d / ".agents" / "plugins" / "xmuse"
+            mcp = plug / "mcp_config.json"
+            try:
+                srv = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]["xmuse"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return [Check("FAIL", f"agent {a['id']}", f"t3 ({instance}/{slug}): {mcp} has no xmuse server", fix)]
+            flat = " ".join(_strings(srv))
+            problems = [p for p, bad in (("plugin.json missing", not (plug / "plugin.json").is_file()),
+                                         (f"not this agent ({a['id']})", f"XMUSE_AGENT={a['id']}" not in flat
+                                          and srv.get("env", {}).get("XMUSE_AGENT") != a["id"]),
+                                         ("points at another state dir", str(state) not in flat),
+                                         ("shim path is not this checkout's", str(config.SHIM) not in flat)) if bad]
+            return [Check("FAIL" if problems else "ok", f"agent {a['id']}",
+                          f"t3 ({instance}/{slug}): " + ("; ".join(problems) if problems else
+                                                         f".agents/plugins/xmuse current{where}"),
+                          fix if problems else "")]
+        return [Check("ok", f"agent {a['id']}", f"t3 ({instance}/{slug}): provider MCP config managed externally{where}")]
     # adapters import lazily: doctor must still run when a dependency they need (zstandard) is missing
     if a["vendor"] == "opencode":
         from .adapters.opencode import instance_dir
@@ -309,19 +365,101 @@ def _strings(o) -> list[str]:
     return []
 
 
+def _mcp_slot(a: dict) -> str | None:
+    """Which single-identity project MCP config file a member writes in its workdir, if any."""
+    info = config.mcp_slot(a["vendor"], a.get("model"))
+    return f"{info[0]} ({info[1]})" if info else None
+
+
 def _instances(ws: Path, agents: list[dict]) -> Check:
     by: dict[str, list[str]] = {}
-    dirs: dict[Path, list[str]] = {}
+    slots: dict[tuple[str, Path], list[dict]] = {}
     for a in agents:
         by.setdefault(a["vendor"], []).append(a["id"])
-        if a["vendor"] == "claude":
-            dirs.setdefault(db.workdir(a, ws).resolve(), []).append(a["id"])
-    shared = {d: ids for d, ids in dirs.items() if len(ids) > 1}
+        slot = _mcp_slot(a)
+        if slot:
+            slots.setdefault((slot, db.workdir(a, ws).resolve()), []).append(a)
+    shared = {k: [a["id"] for a in mems] for k, mems in slots.items()
+              if len(mems) > 1 and not all(a["vendor"] == "agy" for a in mems)}
     return Check("FAIL" if shared else "ok", "instances",
                  ", ".join(f"{v} x{len(ids)} ({', '.join(ids)})" for v, ids in sorted(by.items())),
-                 "one claude agent per directory (.mcp.json carries one identity): " + "; ".join(
-                     f"{', '.join(ids)} share {d}" for d, ids in shared.items())
-                 + f"; give each its own: xmuse --ws {ws} agent add <id> --vendor claude --cwd <dir>" if shared else "")
+                 "one member per project MCP config directory: " + "; ".join(
+                     f"{', '.join(ids)} share {slot} in {d}" for (slot, d), ids in shared.items())
+                 + f"; give each its own: xmuse --ws {ws} agent add <id> --vendor <vendor> --cwd <dir>" if shared else "")
+
+
+def t3_checks(cfg: dict, agents: list[dict]) -> list[Check]:
+    """T3 Code executor checks (form 1b). Never reads or prints the token file's contents."""
+    from .adapters import t3
+    need = any(a["vendor"] == "t3" for a in agents)
+    bad = "FAIL" if need else "warn"
+    t = t3.settings(cfg)
+    out: list[Check] = []
+    # node runtime for xmuse-bridge.ts
+    raw_node = str(t.get("node") or "node")
+    resolved = str(Path(raw_node)) if Path(raw_node).is_file() else shutil.which(raw_node)
+    if not resolved:
+        out.append(Check(bad, "t3 node", f"{raw_node!r} not found",
+                         'set "t3.node" in config.json to a Node >= 22 binary'))
+    else:
+        ver = _run([resolved, "--version"]) or "?"
+        try:
+            major = int(ver.lstrip("v").split(".")[0])
+        except ValueError:
+            major = 0
+        if major and major < NODE_MIN:
+            out.append(Check(bad, "t3 node", f"{resolved} {ver} (too old for xmuse-bridge.ts)",
+                             'set "t3.node" in config.json to Node >= 22 (e.g. Node 26)'))
+        elif major and major < 22:
+            out.append(Check("warn", "t3 node", f"{resolved} {ver} (Node >= 22 recommended for native TS stripping)",
+                             'set "t3.node" in config.json to Node >= 22'))
+        else:
+            out.append(Check("ok", "t3 node", f"{resolved} {ver}"))
+    # bridge script
+    bridge = t.get("bridge")
+    if not bridge:
+        out.append(Check(bad, "t3 bridge", "t3.bridge is not set in config.json",
+                         'set "t3.bridge" to the path of xmuse-bridge.ts in your T3 checkout'))
+    elif not Path(bridge).is_file():
+        out.append(Check(bad, "t3 bridge", f"missing: {bridge}",
+                         'fix "t3.bridge" in config.json to point at xmuse-bridge.ts'))
+    else:
+        out.append(Check("ok", "t3 bridge", str(bridge)))
+    # bearer token file (existence and non-empty check only — never read content)
+    tok = t.get("token_file")
+    if not tok:
+        out.append(Check(bad, "t3 token_file", "t3.token_file is not set in config.json",
+                         'issue a T3 token (t3 auth session issue ...) and set "t3.token_file" in config.json'))
+    else:
+        tp = Path(tok)
+        if not tp.is_file():
+            out.append(Check(bad, "t3 token_file", f"missing: {tok}",
+                             "re-issue with `t3 auth session issue --scope orchestration:read --scope orchestration:operate ...`"))
+        elif tp.stat().st_size == 0:
+            out.append(Check(bad, "t3 token_file", f"empty file: {tok}",
+                             "re-issue a non-empty T3 bearer token into t3.token_file"))
+        else:
+            out.append(Check("ok", "t3 token_file", f"{tok} present (contents not read)"))
+    # runtime_mode
+    mode = t.get("runtime_mode")
+    if mode not in t3.RUNTIME_MODES:
+        out.append(Check(bad, "t3 runtime_mode", f"unknown mode {mode!r} (expected one of {', '.join(t3.RUNTIME_MODES)})",
+                         'set "t3.runtime_mode" in config.json to "full-access" or "approval-required"'))
+    else:
+        out.append(Check("ok", "t3 runtime_mode", str(mode)))
+    # T3 server reachability
+    port = t.get("port")
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        with urllib.request.urlopen(url, timeout=3):
+            pass
+        out.append(Check("ok", "t3 server", f"127.0.0.1:{port} reachable"))
+    except urllib.error.HTTPError as e:
+        out.append(Check("ok", "t3 server", f"127.0.0.1:{port} reachable (HTTP {e.code})"))
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+        out.append(Check(bad, "t3 server", f"127.0.0.1:{port} unreachable ({e})",
+                         "start T3 server with T3CODE_CONFIGURE_MCP=0 on this port (or update t3.port)"))
+    return out
 
 
 def run(state: Path | None) -> list[Check]:

@@ -10,12 +10,12 @@ import subprocess
 from pathlib import Path
 
 from . import auth, config, db
-from .adapters import agy, claude, dsh, opencode
+from .adapters import agy, claude, dsh, opencode, t3
 from .auth import digest
 from .tools import tools_for
 
 WRITERS = {"claude": claude.write_config, "opencode": opencode.write_config, "dsh": dsh.DshDriver.write_config,
-           "agy": agy.AgyDriver.write_config}
+           "agy": agy.AgyDriver.write_config, "t3": t3.T3Driver.write_config}
 # Headless Claude coding profile: edits in the workspace plus test/inspection commands. Anything else
 # (push, rm, network) is denied in -p mode and reported as permission_denied.
 CLAUDE_ALLOW = ["Bash(python -m pytest:*)", "Bash(python3 -m pytest:*)", "Bash(pytest:*)",
@@ -210,15 +210,15 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
     cfg = config.load(state)
     ws = Path(cfg["workspace"])
     settings = dict(settings or {})
-    if "cwd" in settings and vendor not in ("claude", "opencode", "dsh", "agy"):
-        raise SystemExit("--cwd is only for member agents (claude, opencode, dsh, agy)")
+    if "cwd" in settings and vendor not in ("claude", "opencode", "dsh", "agy", "t3"):
+        raise SystemExit("--cwd is only for member agents (claude, opencode, dsh, agy, t3)")
     if settings.get("effort") and vendor != "claude":
         print(f"--effort is only passed to claude; ignored for {vendor} agent {agent_id}")
     if vendor != "claude":
         settings.pop("effort", None)
     elif settings.get("effort") is not None and settings["effort"] not in claude.EFFORTS:
         raise SystemExit(f"--effort must be one of: {', '.join(claude.EFFORTS)}")
-    if vendor in ("claude", "opencode", "dsh", "agy"):
+    if vendor in ("claude", "opencode", "dsh", "agy", "t3"):
         member = _member_cwd(ws, settings["cwd"]) if settings.get("cwd") else None
         if vendor == "dsh" and member is not None and not _dsh_ws_ok(member):
             raise SystemExit(f"--cwd {member}: dsh also needs the member directory on a Windows drive "
@@ -229,14 +229,30 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
     old = db.row(conn.execute("select * from agents where id=?", (agent_id,)))
     if old and old["vendor"] != vendor:
         raise SystemExit(f"agent {agent_id} exists with vendor {old['vendor']}")
-    if vendor == "claude":  # .mcp.json carries one identity: one Claude member per directory (opencode and dsh: T12)
-        here = claude.config_dir(ws, {"settings": json.dumps(settings)}).resolve()
-        for o in db.rows(conn.execute("select * from agents where vendor='claude' and id!=?", (agent_id,))):
-            if claude.config_dir(ws, o).resolve() == here:
+    m_check = model or (old["model"] if old else config.MODELS[vendor])
+    if vendor == "t3":
+        try:
+            t3.split_model(m_check)
+        except ValueError as e:
+            raise SystemExit(str(e))
+    slot_info = config.mcp_slot(vendor, m_check)
+    if slot_info is not None:  # project-level MCP config carries one identity per directory (claude, agy, t3)
+        slot, cfg_name = slot_info
+        here = (claude.config_dir(ws, {"settings": json.dumps(settings)}) if vendor == "claude"
+                else db.workdir({"settings": json.dumps(settings)}, ws)).resolve()
+        for o in db.rows(conn.execute("select * from agents where removed=0 and id!=?", (agent_id,))):
+            o_info = config.mcp_slot(o["vendor"], o.get("model"))
+            if o_info is None or o_info[0] != slot:
+                continue
+            if slot == "antigravity" and vendor == "agy" and o["vendor"] == "agy":
+                continue  # multiple sidebar agy sessions share a workspace (test_agy_join)
+            o_dir = (claude.config_dir(ws, o) if o["vendor"] == "claude" else db.workdir(o, ws)).resolve()
+            if o_dir == here:
+                model_flag = f" --model {m_check}" if vendor == "t3" else ""
                 raise SystemExit(
-                    f"workspace already has a claude agent in {here}: {o['id']} (its .mcp.json carries one identity "
-                    f"per directory). Give {agent_id} its own directory: xmuse agent add {agent_id} --vendor claude "
-                    f"--cwd <dir>, with <dir> inside the workspace or a git worktree of it "
+                    f"workspace already has a {slot} agent in {here}: {o['id']} ({cfg_name} carries one identity "
+                    f"per directory). Give {agent_id} its own directory: xmuse agent add {agent_id} --vendor {vendor}"
+                    f"{model_flag} --cwd <dir>, with <dir> inside the workspace or a git worktree of it "
                     f"(git -C {ws} worktree add <dir>)")
     if vendor == "dsh" and not _dsh_ws_ok(ws):
         raise SystemExit(
@@ -264,6 +280,11 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
         mine = claude.config_dir(ws, agent).resolve()
         if old and (was := claude.config_dir(ws, old).resolve()) != mine:  # moved: drop the configs left behind
             claude.clean_config(was, agent_id)
+        if mine != ws.resolve():
+            _exclude(mine, GENERATED)
+            sync_member_dir(ws, mine, state, cfg)
+    elif vendor == "t3":
+        mine = db.workdir(agent, ws).resolve()
         if mine != ws.resolve():
             _exclude(mine, GENERATED)
             sync_member_dir(ws, mine, state, cfg)

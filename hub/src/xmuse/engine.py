@@ -44,6 +44,9 @@ class Engine:
     def approval(self, agent_id, session: str, request: dict, ancestors=(), human: bool = False) -> None:
         self.q.put(("approval", agent_id, session, request, ancestors, human))
 
+    def approval_resolved(self, request_id: str, decision: str | None = None) -> None:
+        self.q.put(("approval_resolved", request_id, decision))
+
     def progress(self, turn_id: int, update: dict) -> None:
         """Live turn progress from an adapter thread (H4). Memory only; the DB fingerprint moves at most once a
         second so long-polling sidebars refresh without a storm."""
@@ -456,9 +459,10 @@ class Engine:
             log.warning("rejected permission %s from unknown session %s (no owning member)",
                         req.get("id"), session)
             return
+        drv = self.drivers.get(row["vendor"])
         auto = auto_decision(req.get("action"), req.get("resources"), self.shell_policy,
                              str(db.workdir(row, self.ws))) \
-            if "opencode" in self.drivers else None
+            if row["vendor"] == "opencode" and drv is not None else None
         with db.tx(conn):
             cur = conn.execute("insert or ignore into approvals(id, agent_id, vendor_session, action, resources,"
                                " created_at) values(?,?,?,?,?,?)", (req["id"], agent_id, session, req.get("action"),
@@ -469,9 +473,9 @@ class Engine:
                 any(isinstance(c, str) and names_runner(c) for c in req.get("resources") or []):
             log.warning("open-experiment: %s runs a build/test runner (approved, flagged): %s", agent_id,
                         req.get("resources"))
-        if auto:  # not one of the consequential commands (env prefix stripped): no need to bother the human
+        if auto and hasattr(drv, "approve"):  # not one of the consequential commands (env prefix stripped): no need to bother the human
             try:
-                self.drivers["opencode"].approve(session, req["id"], auto, agent_id)
+                drv.approve(session, req["id"], auto, agent_id)
                 with db.tx(conn):
                     conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=?",
                                  (auto, db.now(), req["id"]))
@@ -480,10 +484,22 @@ class Engine:
                 return
             except Exception:
                 log.exception("auto-approve failed; asking the human")
+        via_t3 = " (or approve directly in the T3 client)" if row["vendor"] == "t3" else ""
         mail.notice(conn, mail.dm_id(agent_id or "unknown", HUMAN),
                     f"{agent_id} asks permission: {req.get('action')} {req.get('resources')} — the user decides: "
                     f"`xmuse approve {req['id']} once|always|reject` in their own terminal, or the desktop "
-                    f"coordinator asks the user and relays the answer with xmuse_approve")
+                    f"coordinator asks the user and relays the answer with xmuse_approve{via_t3}")
+
+    def _on_approval_resolved(self, request_id: str, decision: str | None = None) -> None:
+        conn = self.db()
+        a = db.row(conn.execute("select * from approvals where id=? and state='pending'", (request_id,)))
+        if a is None:
+            return
+        with db.tx(conn):
+            conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=? and state='pending'",
+                         (decision or "external", db.now(), request_id))
+        mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", HUMAN),
+                    f"approval {a['id']} ({a['action']} {a['resources']}): {decision or 'resolved'} in vendor UI")
 
     # ---- cancel, sweep, recovery ---------------------------------------------------
     def stop(self, agent: str | None = None, thread: str | None = None) -> dict:
@@ -533,9 +549,41 @@ class Engine:
     def _recover(self) -> None:
         """Hub restart: turns that were running have no live adapter; requeue their messages."""
         conn = self.db()
+        self._recovered_turns: list[tuple[dict, str | None]] = []
         with db.tx(conn):
-            for t in db.rows(conn.execute("select id from turns where state='running'")):
+            for t in db.rows(conn.execute("select * from turns where state='running'")):
+                vs = None
+                if t.get("session_id"):
+                    r = conn.execute("select vendor_session from sessions where id=?", (t["session_id"],)).fetchone()
+                    vs = r[0] if r else None
+                self._recovered_turns.append((t, vs))
                 conn.execute("update turns set state='failed', ended_at=?, error='hub restarted' where id=?",
                              (db.now(), t["id"]))
                 conn.execute("update deliveries set state='queued', turn_id=null where turn_id=? and state='admitted'",
                              (t["id"],))
+
+    def recover_drivers(self) -> None:
+        """Called by Hub after drivers are attached: let external-executor drivers (e.g. T3) stop orphaned runs."""
+        pending = getattr(self, "_recovered_turns", [])
+        if not pending:
+            return
+        self._recovered_turns = []
+        conn = self.db()
+        for t, vs in pending:
+            row = db.row(conn.execute("select vendor from agents where id=?", (t["agent_id"],)))
+            drv = self.drivers.get(row["vendor"]) if row else None
+            if drv is not None and hasattr(drv, "recover_turn"):
+                try:
+                    stopped = drv.recover_turn(t, vs)
+                except Exception:  # noqa: BLE001 - best-effort cleanup on startup
+                    log.exception("driver recovery for turn %s failed", t["id"])
+                    continue
+                if stopped:  # the run is gone, and so are the permission requests it was waiting on
+                    for a in db.rows(conn.execute("select * from approvals where state='pending' and vendor_session=?",
+                                                  (stopped,))):
+                        with db.tx(conn):
+                            conn.execute("update approvals set state='decided', decision='expired', decided_at=?"
+                                         " where id=? and state='pending'", (db.now(), a["id"]))
+                        mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", HUMAN),
+                                    f"审批 {a['id']} 已过期（hub 重启时停掉了 {a['agent_id']} 在 T3 里的那次运行，"
+                                    f"请求随之取消；它的消息已重新排队）")

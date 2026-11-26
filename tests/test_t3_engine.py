@@ -1,0 +1,468 @@
+"""The t3 vendor (form 1b): T3 Code runs the member, the hub schedules it, one bridge call per turn.
+
+The bridge is faked (tests/fakes/fake_t3_bridge.py, run with this Python in place of Node): it answers like
+xmuse-bridge.ts and can call xmuse tools as the member."""
+import json
+import sys
+from pathlib import Path
+
+from xmuse import evidence
+from xmuse.adapters import t3
+from xmuse.adapters.base import Usage
+
+FAKE = Path(__file__).parent / "fakes" / "fake_t3_bridge.py"
+
+
+def t3_make(make, tmp_path, agents=(("c1", "t3"),), **cfg):
+    tok = tmp_path / "t3-token"
+    tok.write_text("not-a-real-token\n")
+    return make(list(agents), t3={"bridge": str(FAKE), "node": sys.executable, "token_file": str(tok), "port": 1},
+                **cfg)
+
+
+def plan(h, *steps):
+    d = h.home / "fake-t3"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "plan.json").write_text(json.dumps(list(steps)))
+    (d / "n").write_text("0")
+
+
+def calls(h):
+    f = h.home / "fake-t3" / "calls.jsonl"
+    return [json.loads(x) for x in f.open()] if f.exists() else []
+
+
+def test_a_wake_starts_a_thread_then_continues_it(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    plan(h, {}, {})
+    h.send("c1", "ping")
+    h.wait_quiet()
+    h.send("c1", "again")
+    h.wait_quiet()
+    first, second = calls(h)
+    tid1 = f"xmuse-{uid}-c1-t1"
+    assert first["threadId"] is None and first["threadIdForNew"] == tid1
+    assert (first["commandId"], first["messageId"]) == (f"xmuse:{uid}:turn:1", f"xmuse-{uid}-turn-1")
+    assert (first["instanceId"], first["model"], first["runtimeMode"]) == ("claudeAgent", "claude-haiku-5-5",
+                                                                          "full-access")
+    assert first["workspace"] == str(h.ws) and "ping" in first["text"]
+    assert second["threadId"] == tid1 and second["commandId"] == f"xmuse:{uid}:turn:2"
+    assert [t["state"] for t in h.turns()] == ["succeeded", "succeeded"]
+    assert h.q("select vendor_session from sessions where agent_id='c1' and state='current'")[0][
+        "vendor_session"] == tid1
+    t = h.turns()[0]
+    assert (t["input"], t["cache_read"], t["cache_write"], t["output"], t["context"]) == (50, 800, 150, 20, 1200)
+    # it said nothing through xmuse: its last reply goes back to the thread that woke it
+    assert h.q("select body from messages where sender='c1' and via='auto_reply'")[0]["body"] == "fake reply"
+
+
+def test_a_member_answers_through_xmuse(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"state": str(h.state), "as": "c1", "calls": [
+        ["xmuse_send", {"to": "human", "body": "pong"}],
+        ["xmuse_done", {"summary": "replied", "next": "none"}]]})
+    h.send("c1", "ping")
+    h.wait_quiet()
+    assert [(m["kind"], m["body"].split("\n")[0]) for m in h.q(
+        "select kind, body from messages where sender='c1' order by id")] == [("message", "pong"), ("done", "replied")]
+    assert h.q("select 1 from messages where via='auto_reply'") == []
+
+
+def test_another_vendor_session_resends_the_snapshot(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"result": {"nativeId": "n1"}}, {"result": {"nativeId": "n1"}}, {"result": {"nativeId": "n2"}})
+    for text in ("one", "two"):
+        h.send("c1", text)
+        h.wait_quiet()
+    sid = h.q("select id from sessions where agent_id='c1' and state='current'")[0]["id"]
+    assert h.q("select 1 from seen where session_id=?", sid)  # same vendor session: the watermark holds
+    h.send("c1", "three")
+    h.wait_quiet()
+    h.wait(lambda: not h.q("select 1 from seen where session_id=?", sid), what="watermark reset")
+
+
+def test_a_lost_thread_starts_over_in_a_fresh_one(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    tid1, tid3 = f"xmuse-{uid}-c1-t1", f"xmuse-{uid}-c1-t3"
+    plan(h, {}, {"result": {"ok": False, "error": f"Failed to load orchestration V2 thread {tid1}"}}, {})
+    h.send("c1", "one")
+    h.wait_quiet()
+    h.send("c1", "two")
+    h.wait_quiet()
+    c = calls(h)
+    assert [x["threadId"] for x in c] == [None, tid1, None]
+    assert c[2]["threadIdForNew"] == tid3  # the retry is a new turn, so a new thread id
+    assert h.q("select vendor_session from sessions where agent_id='c1' and state='current'")[0][
+        "vendor_session"] == tid3
+
+
+def test_a_failed_run_is_a_failed_turn(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"result": {"status": "failed", "runStatus": "failed", "reply": None}})
+    h.send("c1", "ping")
+    h.wait_quiet()
+    [t] = h.turns()
+    assert t["state"] == "failed" and "T3 run failed" in t["error"]
+
+
+def test_write_config_per_t3_instance(tmp_path):
+    ws, state = tmp_path / "ws", tmp_path / "state"
+    ws.mkdir()
+    (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    (ws / ".claude").mkdir()
+    (ws / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"Stop": []}}))
+    t3.T3Driver.write_config(ws, {"id": "c1", "model": "claudeAgent/claude-haiku-5-5", "settings": "{}"}, state)
+    mcp = json.loads((ws / ".mcp.json").read_text())["mcpServers"]
+    assert set(mcp) == {"other", "xmuse"} and mcp["xmuse"]["env"] == {"XMUSE_STATE": str(state), "XMUSE_AGENT": "c1"}
+    s = json.loads((ws / ".claude" / "settings.json").read_text())
+    assert s["hooks"] == {"Stop": []} and s["enabledMcpjsonServers"] == ["xmuse"]
+    assert s["permissions"]["allow"] == ["mcp__xmuse__*"]
+    t3.T3Driver.write_config(ws, {"id": "g1", "model": "antigravity/gemini-3.8-flash", "settings": "{}"}, state)
+    plug = ws / ".agents" / "plugins" / "xmuse"
+    assert json.loads((plug / "plugin.json").read_text()) == {"name": "xmuse"}
+    assert json.loads((plug / "mcp_config.json").read_text())["mcpServers"]["xmuse"]["env"]["XMUSE_AGENT"] == "g1"
+    assert not (ws / ".agents" / "hooks.json").exists()  # T3 answers permissions; no xmuse gate inside T3
+
+
+def test_model_and_usage_helpers():
+    assert t3.split_model("antigravity/gemini-3.8-flash") == ("antigravity", "gemini-3.8-flash")
+    for bad in ("", "claude-haiku-5-5", "claudeAgent/"):
+        try:
+            t3.split_model(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    u = t3.usage_of({"turnTokenUsage": {"inputTokens": 100, "cachedInputTokens": 60, "cacheCreationTokens": 30,
+                                        "outputTokens": 7}, "tokenUsage": {"usedTokens": 107}, "fileChanges": 1},
+                    "m")
+    assert u == Usage(input=10, cache_read=60, cache_write=30, output=7, context=107, calls=1, mode="code", model="m")
+    # Antigravity ACP leaves tokenUsage null and reports cumulative turnTokenUsage.inputTokens across all calls:
+    # context must stay 0 (not 832k), while contextUsage.usedTokens is used when present.
+    agy = t3.usage_of({"tokenUsage": None, "contextUsage": None,
+                       "turnTokenUsage": {"inputTokens": 832676, "cachedInputTokens": 736207, "cacheCreationTokens": 0,
+                                          "outputTokens": 8855}, "commands": 24}, "gemini-3.8-flash")
+    assert agy == Usage(input=96469, cache_read=736207, cache_write=0, output=8855, context=0, calls=1,
+                        mode="code", model="gemini-3.8-flash")
+    with_ctx = t3.usage_of({"tokenUsage": None, "contextUsage": {"usedTokens": 42000},
+                            "turnTokenUsage": {"inputTokens": 200000, "cachedInputTokens": 150000,
+                                               "outputTokens": 500}}, "m")
+    assert with_ctx.context == 42000 and with_ctx.total == 200500
+
+
+def test_null_token_usage_does_not_trigger_context_notice(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"result": {"tokenUsage": None, "contextUsage": None,
+                        "turnTokenUsage": {"inputTokens": 832676, "cachedInputTokens": 736207,
+                                           "cacheCreationTokens": 0, "outputTokens": 8855}, "commands": 24}})
+    h.send("c1", "review")
+    h.wait_quiet()
+    assert h.turns()[0]["context"] == 0
+    assert h.q("select body from messages where kind='notice' and body like '%session holds about%'") == []
+
+
+def test_compacted_flag_resets_watermark(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"result": {"nativeId": "n1"}}, {"result": {"nativeId": "n1", "compacted": True}})
+    h.send("c1", "one")
+    h.wait_quiet()
+    sid = h.q("select id from sessions where agent_id='c1' and state='current'")[0]["id"]
+    assert h.q("select 1 from seen where session_id=?", sid)
+    h.send("c1", "two")
+    h.wait_quiet()
+    h.wait(lambda: not h.q("select 1 from seen where session_id=?", sid), what="watermark reset on compaction")
+
+
+def test_interrupt_on_first_turn_stops_t3_thread(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    plan(h, {"sleep": 10})
+    h.send("c1", "long job")
+    h.wait(lambda: len(calls(h)) >= 1, what="bridge started")
+    h.hub.engine.stop()
+    h.wait_quiet()
+    h.wait(lambda: any(c.get("action") == "stop" for c in calls(h)), what="stop action sent")
+    stop_calls = [c for c in calls(h) if c.get("action") == "stop"]
+    assert stop_calls[0]["threadId"] == f"xmuse-{uid}-c1-t1"
+    assert h.turns()[0]["state"] == "interrupted"
+
+
+def test_t3_turn_log_streams_evidence_while_turn_runs(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    events = [
+        {"event": "run_started", "threadId": "xmuse-c1-t1", "runId": "run:xmuse-c1-t1:0"},
+        {"event": "turn_item", "item": {"id": "fc1", "type": "file_change", "status": "completed",
+                                        "fileName": "src/hello.py",
+                                        "changes": [{"operation": "create", "path": "src/hello.py"}]}},
+        {"event": "turn_item", "item": {"id": "cmd1", "type": "command_execution", "status": "completed",
+                                        "input": "python -m pytest -q", "output": "2 passed in 0.1s",
+                                        "exitCode": 0, "outputIndicatesFailure": False}},
+    ]
+    plan(h, {
+        "state": str(h.state), "as": "c1", "events": events, "pause": 0.3,
+        "calls": [["xmuse_done", {"summary": "built hello", "next": "none", "evidence": [
+            {"kind": "diff", "ref": "src/hello.py"},
+            {"kind": "test", "ref": "python -m pytest -q", "result": "2 passed"}]}]],
+        "result": {"commands": 1, "fileChanges": 1},
+    }, {
+        "state": str(h.state), "as": "c1",
+        "events": [{"event": "run_started", "threadId": "xmuse-c1-t1", "runId": "run:xmuse-c1-t1:1"}],
+        "pause": 0.3,
+        "calls": [["xmuse_done", {"summary": "claimed test", "next": "none", "evidence": [
+            {"kind": "test", "ref": "pytest nonexistent", "result": "passed"}]}]],
+    })
+    h.send("c1", "build hello")
+    h.wait_quiet()
+    mid1 = h.q("select id from messages where kind='done' order by id")[0]["id"]
+    assert evidence.status(h.conn(), mid1) == ("verified", [])
+
+    h.send("c1", "run nonexistent")
+    h.wait_quiet()
+    mid2 = h.q("select id from messages where kind='done' order by id")[1]["id"]
+    st, problems = evidence.status(h.conn(), mid2)
+    assert st == "unverified" and "not run in this turn" in problems[0]
+
+
+def test_t3_approval_required_roundtrip_via_hub_approve(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {
+        "events": [
+            {"event": "run_started", "threadId": "xmuse-c1-t1", "runId": "run:xmuse-c1-t1:0"},
+            {"event": "approval_request", "threadId": "xmuse-c1-t1", "requestId": "req-t3-1",
+             "kind": "command_execution", "prompt": "Run rm -rf build?", "reason": "approval-required"},
+        ],
+        "wait_approved": "req-t3-1",
+    })
+    h.send("c1", "clean build")
+    h.wait(lambda: h.q("select * from approvals where id='req-t3-1' and state='pending'"), what="t3 approval pending")
+    # the notice is written just after the row is committed: wait for it too
+    h.wait(lambda: h.q("select 1 from messages where kind='notice' and body like '%req-t3-1%'"), what="approval notice")
+    notices = h.q("select body from messages where kind='notice' and body like '%req-t3-1%'")
+    assert "xmuse approve req-t3-1" in notices[0]["body"] and "T3 client" in notices[0]["body"]
+    res = h.hub.admin_approve({"id": "req-t3-1", "decision": "once"})
+    assert res == {"ok": True}
+    h.wait_quiet()
+    assert h.turns()[0]["state"] == "succeeded"
+    row = h.q("select state, decision from approvals where id='req-t3-1'")[0]
+    assert (row["state"], row["decision"]) == ("decided", "once")
+    approve_calls = [c for c in calls(h) if c.get("action") == "approve"]
+    assert approve_calls and approve_calls[0]["requestId"] == "req-t3-1" and approve_calls[0]["decision"] == "accept"
+
+
+def test_t3_approval_resolved_in_t3_ui_closes_pending_row(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {
+        "events": [
+            {"event": "run_started", "threadId": "xmuse-c1-t1", "runId": "run:xmuse-c1-t1:0"},
+            {"event": "approval_request", "threadId": "xmuse-c1-t1", "requestId": "req-t3-ui",
+             "kind": "file_change", "prompt": "Edit hello.py"},
+        ],
+        "pause": 0.25,
+        "after_events": [
+            {"event": "approval_resolved", "threadId": "xmuse-c1-t1", "requestId": "req-t3-ui",
+             "status": "resolved", "decision": "accept"},
+        ],
+    })
+    h.send("c1", "edit hello")
+    h.wait_quiet()
+    row = h.q("select state, decision from approvals where id='req-t3-ui'")[0]
+    assert (row["state"], row["decision"]) == ("decided", "accept")
+    assert h.q("select body from messages where kind='notice' and body like '%vendor UI%'")
+
+
+def test_t3_failed_run_includes_run_error_and_missing_config_fails_cleanly(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    plan(h, {"result": {"status": "failed", "runStatus": "failed", "runError": "rate limit exceeded", "reply": None}})
+    h.send("c1", "ping")
+    h.wait_quiet()
+    assert "rate limit exceeded" in h.turns()[0]["error"]
+    # Missing bridge config fails cleanly instead of raising KeyError
+    h.hub.cfg["t3"].pop("bridge", None)
+    h.send("c1", "ping again")
+    h.wait_quiet()
+    assert h.turns()[1]["state"] == "failed" and "t3.bridge" in h.turns()[1]["error"]
+
+
+def test_t3_init_rejects_bad_model_and_same_dir_mcp_collision_but_allows_cwd(tmp_path, monkeypatch):
+    import subprocess
+    import pytest
+    from xmuse import init as xinit
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XMUSE_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.delenv("XMUSE_STATE", raising=False)
+    (tmp_path / "home").mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    state = xinit.init(ws)
+    with pytest.raises(SystemExit):
+        xinit.add_agent(state, "bad", "t3", model="no-slash")
+    xinit.add_agent(state, "c1", "t3", model="claudeAgent/claude-haiku-5-5")
+    xinit.add_agent(state, "g1", "t3", model="antigravity/gemini-3.8-flash")  # different MCP slot: allowed
+    with pytest.raises(SystemExit) as e:
+        xinit.add_agent(state, "c2", "t3", model="claudeAgent/claude-opus-5-5")  # same slot & dir: rejected
+    assert "c1" in str(e.value) and "--cwd" in str(e.value)
+    sub = ws / "sub-c2"
+    sub.mkdir()
+    xinit.add_agent(state, "c2", "t3", model="claudeAgent/claude-opus-5-5", settings={"cwd": str(sub)})
+    assert json.loads((sub / ".mcp.json").read_text())["mcpServers"]["xmuse"]["env"]["XMUSE_AGENT"] == "c2"
+    # Symmetric reverse collisions: adding claude or agy in a directory already owned by t3 claudeAgent/antigravity
+    with pytest.raises(SystemExit) as e2:
+        xinit.add_agent(state, "c-raw", "claude")
+    assert "c1" in str(e2.value)
+    with pytest.raises(SystemExit) as e3:
+        xinit.add_agent(state, "g-raw", "agy")
+    assert "g1" in str(e3.value)
+
+
+def test_room_uid_isolates_t3_ids_across_rooms(tmp_path):
+    s1, s2 = tmp_path / "state1", tmp_path / "state2"
+    u1, u2 = t3.room_uid(s1), t3.room_uid(s2)
+    assert len(u1) == 8 and len(u2) == 8 and u1 != u2
+    assert t3.room_uid(s1) == u1  # stable on repeat reads
+
+
+def test_first_turn_hub_timeout_stops_t3_thread_and_preserves_session(make, tmp_path, monkeypatch):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    tid1 = f"xmuse-{uid}-c1-t1"
+    drv = h.hub.engine.drivers["t3"]
+    # Shorten hub-side bridge kill timer so timeout fires immediately after run_started
+    orig_bridge = drv.headless.bridge
+
+    def fast_timeout(req, timeout, *args, **kwargs):
+        return orig_bridge(req, 0.5 if req.get("action") != "stop" else timeout, *args, **kwargs)
+
+    monkeypatch.setattr(drv.headless, "bridge", fast_timeout)
+    plan(h, {"events": [{"event": "run_started", "threadId": tid1, "runId": "r1"}], "sleep": 10})
+    h.send("c1", "hangs after start")
+    h.wait_quiet()
+    assert h.turns()[0]["state"] == "failed" and "did not finish" in h.turns()[0]["error"]
+    stop_calls = [c for c in calls(h) if c.get("action") == "stop"]
+    assert stop_calls and stop_calls[0]["threadId"] == tid1
+    assert h.q("select vendor_session from sessions where agent_id='c1' and state='current'")[0][
+        "vendor_session"] == tid1
+
+
+def test_t3_approve_error_classification_and_restart_keeps_t3_approvals(make, tmp_path):
+    import pytest
+    from xmuse import db
+    from xmuse.server import Hub
+    from xmuse.tools import ToolError
+
+    h = t3_make(make, tmp_path)
+    conn = h.conn()
+    # Insert 3 pending t3 approvals + 1 pending opencode approval
+    with db.tx(conn):
+        for aid in ("req-cancelled", "req-unreachable", "req-denied"):
+            conn.execute("insert into approvals(id, agent_id, vendor_session, action, resources, created_at)"
+                         " values(?,?,?,?,?,?)", (aid, "c1", "t-1", "command", "[]", db.now()))
+        conn.execute("insert into agents(id, vendor, model, family, role, settings, token_digest, created_at)"
+                     " values('oc1', 'opencode', 'm/x', 'opencode', '', '{}', 'd', 0)")
+        conn.execute("insert into approvals(id, agent_id, vendor_session, action, resources, created_at)"
+                     " values('req-oc', 'oc1', 's-oc', 'shell', '[]', ?)", (db.now(),))
+    # expire_stale_approvals expires opencode, keeps t3 pending
+    assert h.hub.expire_stale_approvals() == 1
+    assert h.q("select state, decision from approvals where id='req-oc'")[0]["decision"] == "expired"
+    assert h.q("select state from approvals where id='req-cancelled'")[0]["state"] == "pending"
+
+    ov = h.home / "fake-t3" / "approve-result.json"
+    ov.parent.mkdir(parents=True, exist_ok=True)
+    # 1. cancelled -> expired cleanly via ApprovalGoneError
+    ov.write_text(json.dumps({"ok": False, "error": "Runtime request req-cancelled is cancelled."}))
+    assert h.hub.admin_approve({"id": "req-cancelled", "decision": "once"}) == {"ok": True, "expired": True}
+    # 2. unreachable -> expired cleanly via ConnectionError
+    ov.write_text(json.dumps({"ok": False, "error": "T3 server unreachable at http://127.0.0.1:1: ECONNREFUSED"}))
+    assert h.hub.admin_approve({"id": "req-unreachable", "decision": "once"}) == {"ok": True, "expired": True}
+    # 3. real refusal -> raises ToolError("approval_failed"), row stays pending
+    ov.write_text(json.dumps({"ok": False, "error": "forbidden: missing scope"}))
+    with pytest.raises(ToolError) as err:
+        h.hub.admin_approve({"id": "req-denied", "decision": "once"})
+    assert err.value.code == "approval_failed"
+    assert h.q("select state from approvals where id='req-denied'")[0]["state"] == "pending"
+
+    # Simulate hub restart with an orphaned running t3 turn -> recover_drivers stops it in T3
+    uid = t3.room_uid(h.state)
+    h.hub.shutdown()
+    c2 = db.connect(h.state / "hub.db")
+    try:
+        with db.tx(c2):
+            c2.execute("delete from approvals where agent_id='oc1'")
+            c2.execute("delete from agents where id='oc1'")
+            sid = c2.execute("insert into sessions(agent_id, thread_id, vendor_session, state, origin, created_at)"
+                             " values('c1', 'dm:c1+human', ?, 'current', 'fresh', ?)",
+                             (f"xmuse-{uid}-c1-t99", db.now())).lastrowid
+            c2.execute("insert into turns(id, agent_id, session_id, adapter, state, started_at)"
+                       " values(99, 'c1', ?, 't3_bridge', 'running', ?)", (sid, db.now()))
+    finally:
+        c2.close()
+    restarted = Hub(h.state)
+    try:
+        stop_calls = [c for c in calls(h) if c.get("action") == "stop" and c.get("threadId") == f"xmuse-{uid}-c1-t99"]
+        assert stop_calls
+        assert restarted.db().execute("select state from turns where id=99").fetchone()[0] == "failed"
+        assert restarted.db().execute("select state from approvals where id='req-denied'").fetchone()[0] == "pending"
+    finally:
+        restarted.lock.close()
+
+
+def test_a_bridge_that_failed_after_sending_is_stopped_by_the_hub(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    plan(h, {"result": {"ok": False, "threadId": None, "sent": True, "stopped": False, "error": "socket closed"}},
+         {"result": {"ok": False, "threadId": None, "sent": True, "stopped": True, "error": "socket closed"}})
+    for text in ("one", "two"):
+        h.send("c1", text)
+        h.wait_quiet()
+    # only the first: the second bridge stopped its own run
+    assert [c["threadId"] for c in calls(h) if c.get("action") == "stop"] == [f"xmuse-{uid}-c1-t1"]
+    assert [t["state"] for t in h.turns()] == ["failed", "failed"]
+    assert all(r["vendor_session"] is None for r in h.q("select vendor_session from sessions where agent_id='c1'"))
+
+
+def test_a_hub_timeout_before_the_run_started_stops_but_binds_nothing(make, tmp_path, monkeypatch):
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    drv = h.hub.engine.drivers["t3"]
+    orig = drv.headless.bridge
+    monkeypatch.setattr(drv.headless, "bridge", lambda req, timeout, *a, **k: orig(
+        req, 0.5 if req.get("action") != "stop" else timeout, *a, **k))
+    plan(h, {"sleep": 10})  # no run_started: T3 may never have taken the launch
+    h.send("c1", "hangs before start")
+    h.wait_quiet()
+    assert "did not finish" in h.turns()[0]["error"]
+    assert [c["threadId"] for c in calls(h) if c.get("action") == "stop"] == [f"xmuse-{uid}-c1-t1"]
+    assert all(r["vendor_session"] is None for r in h.q("select vendor_session from sessions where agent_id='c1'"))
+
+
+def test_a_restart_expires_the_approvals_of_the_run_it_stops(make, tmp_path):
+    from xmuse import db
+    from xmuse.server import Hub
+
+    h = t3_make(make, tmp_path)
+    uid = t3.room_uid(h.state)
+    tid = f"xmuse-{uid}-c1-t7"
+    h.hub.shutdown()
+    c2 = db.connect(h.state / "hub.db")
+    try:
+        with db.tx(c2):
+            sid = c2.execute("insert into sessions(agent_id, thread_id, vendor_session, state, origin, created_at)"
+                             " values('c1', 'dm:c1+human', ?, 'current', 'fresh', ?)", (tid, db.now())).lastrowid
+            c2.execute("insert into turns(id, agent_id, session_id, adapter, state, started_at)"
+                       " values(7, 'c1', ?, 't3_bridge', 'running', ?)", (sid, db.now()))
+            for aid, vs in (("req-run", tid), ("req-other", "another-thread")):
+                c2.execute("insert into approvals(id, agent_id, vendor_session, action, resources, created_at)"
+                           " values(?,?,?,?,?,?)", (aid, "c1", vs, "command", "[]", db.now()))
+    finally:
+        c2.close()
+    restarted = Hub(h.state)
+    try:
+        conn = restarted.db()
+        assert tuple(conn.execute("select state, decision from approvals where id='req-run'").fetchone()) == (
+            "decided", "expired")
+        assert conn.execute("select state from approvals where id='req-other'").fetchone()[0] == "pending"
+        assert conn.execute("select 1 from messages where kind='notice' and body like '%req-run%'").fetchone()
+    finally:
+        restarted.lock.close()

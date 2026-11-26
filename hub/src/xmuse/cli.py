@@ -400,7 +400,7 @@ def main(argv=None) -> None:
     p.add_argument("action", choices=["add", "list", "remove", "release"])  # remove: take a member out of the room;
     # release: free its session binding so the next join (the coordinator's sidebar) can take the member over
     p.add_argument("id", nargs="?")
-    p.add_argument("--vendor", choices=["claude", "opencode", "dsh", "agy"])
+    p.add_argument("--vendor", choices=["claude", "opencode", "dsh", "agy", "t3"])
     p.add_argument("--model")
     p.add_argument("--role", default="")
     p.add_argument("--description", help="what this member is responsible for (peers and the sidebars see it)")

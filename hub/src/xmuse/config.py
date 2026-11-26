@@ -68,8 +68,9 @@ DEFAULTS = {
 }
 
 MODELS = {"claude": "claude-opus-5-5", "opencode": "opencode-go/muse-spark-1.3-contributor",
-          "dsh": "opencode-go/muse-spark-1.3-contributor", "agy": "gemini-3.8-flash-high"}
-FAMILIES = {"claude": "anthropic", "opencode": "opencode", "dsh": "deepseek", "agy": "google"}  # fallback when the model says nothing
+          "dsh": "opencode-go/muse-spark-1.3-contributor", "agy": "gemini-3.8-flash-high",
+          "t3": "claudeAgent/claude-haiku-5-5"}
+FAMILIES = {"claude": "anthropic", "opencode": "opencode", "dsh": "deepseek", "agy": "google", "t3": "t3"}  # fallback when the model says nothing
 # The family a peer sees is the model's, not the shell's (audit C; T8): dsh running muse-spark is not "deepseek".
 MODEL_FAMILIES = [("claude", "anthropic"), ("deepseek", "deepseek"), ("muse-spark", "opencode"), ("gpt-", "openai"),
                   ("gemini", "google"), ("qwen", "qwen"), ("glm", "zhipu"), ("kimi", "moonshot")]
@@ -78,6 +79,22 @@ MODEL_FAMILIES = [("claude", "anthropic"), ("deepseek", "deepseek"), ("muse-spar
 def family(vendor: str, model: str | None) -> str:
     m = (model or "").lower()
     return next((f for key, f in MODEL_FAMILIES if key in m), FAMILIES[vendor])
+
+
+def mcp_slot(vendor: str, model: str | None = None) -> tuple[str, str] | None:
+    """Which single-identity project MCP config file a member writes in its workdir: (slot_name, file_label) or None.
+    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/t3."""
+    if vendor == "claude":
+        return ("claude", ".mcp.json")
+    if vendor == "agy":
+        return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+    if vendor == "t3":
+        inst = (model or "").partition("/")[0]
+        if inst.startswith("claude"):
+            return ("claude", ".mcp.json")
+        if inst.startswith("antigravity"):
+            return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+    return None
 
 REPO = Path(__file__).resolve().parents[3]
 SHIM = REPO / "shim" / "server.ts"

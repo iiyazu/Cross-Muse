@@ -22,6 +22,7 @@ from . import wakepack
 from . import otel_remote
 from . import room as rooms
 from .adapters.agy import AgyDriver
+from .adapters.t3 import ApprovalGoneError, T3Driver
 from .adapters.claude import ClaudeDriver
 from .adapters.dsh import DshDriver
 from .adapters.opencode import POLICIES, OpenCodeDriver, Server
@@ -106,6 +107,9 @@ class Hub:
             self.engine.drivers["dsh"] = DshDriver(self.engine, state, self.cfg)
         if self.db().execute("select 1 from agents where vendor='agy'").fetchone():
             self.engine.drivers["agy"] = AgyDriver(self.engine, state, self.cfg)
+        if self.db().execute("select 1 from agents where vendor='t3'").fetchone():
+            self.engine.drivers["t3"] = T3Driver(self.engine, state, self.cfg)
+        self.engine.recover_drivers()
         self.expire_stale_approvals()
 
     def precheck(self) -> list[str]:
@@ -347,20 +351,26 @@ class Hub:
             raise ToolError("unknown_approval", f"no approval {body['id']}")
         if a["state"] == "decided":
             raise ToolError("invalid_arguments", f"approval {a['id']} was already decided ({a['decision']})")
-        drv = self.engine.drivers.get("opencode")
+        agent = db.row(conn.execute("select vendor from agents where id=?", (a["agent_id"],))) if a["agent_id"] else None
+        vendor = agent["vendor"] if agent else "opencode"
+        drv = self.engine.drivers.get(vendor)
         try:
-            if drv is None:
-                raise ConnectionError("no opencode driver in this hub")
+            if drv is None or not hasattr(drv, "approve"):
+                raise ConnectionError(f"no {vendor} approval driver in this hub")
             drv.approve(a["vendor_session"], a["id"], body["decision"], a["agent_id"])
         except urllib.error.HTTPError as e:
             if e.code != 404:  # a real refusal from opencode: a JSON error, never a dropped connection
-                raise ToolError("approval_failed", f"opencode answered HTTP {e.code} for approval {a['id']}")
+                raise ToolError("approval_failed", f"{vendor} answered HTTP {e.code} for approval {a['id']}")
             return self._expire_approval(conn, a)  # the request no longer exists on its side
-        except (urllib.error.URLError, ConnectionError, TimeoutError):  # its server is gone (hub or machine restart)
+        except (ApprovalGoneError, urllib.error.URLError, ConnectionError, TimeoutError):  # gone or already resolved
             return self._expire_approval(conn, a)
+        except RuntimeError as e:
+            raise ToolError("approval_failed", str(e))
         with db.tx(conn):
-            conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=?",
-                         (body["decision"], db.now(), a["id"]))
+            cur = conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=?"
+                               " and state='pending'", (body["decision"], db.now(), a["id"]))
+        if cur.rowcount == 0:
+            return {"ok": True}
         who = f"the user via {via}" + (f' ("{user_said}")' if user_said else "") if via else "the user (terminal)"
         mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", config.HUMAN),
                     f"approval {a['id']} ({a['action']} {a['resources']}): {body['decision']}, decided by {who}")
@@ -377,9 +387,12 @@ class Hub:
 
     def expire_stale_approvals(self) -> int:
         """Startup: opencode serve is this hub's child, so after a restart no earlier pending permission request
-        can be answered any more. share: rows are DM share requests, not opencode's: left alone."""
+        can be answered any more. share: rows (DM share requests) and t3 rows (external T3 server outlives the hub)
+        are left alone."""
         conn = self.db()
-        rows = db.rows(conn.execute("select * from approvals where state='pending' and id not like 'share:%'"))
+        rows = db.rows(conn.execute(
+            "select * from approvals where state='pending' and id not like 'share:%'"
+            " and coalesce(agent_id, '') not in (select id from agents where vendor='t3')"))
         for a in rows:
             self._expire_approval(conn, a)
         return len(rows)
@@ -848,6 +861,11 @@ class Hub:
         return v
 
     def _model_ok(self, vendor: str, model: str) -> None:
+        if vendor == "t3":
+            inst, _, slug = (model or "").strip().partition("/")
+            if not inst or not slug:
+                raise rooms.ApiError(400, "bad_request", "model: a t3 member's model is <T3 provider instance>/<model>")
+            return
         if not model.strip() or vendor in ("opencode", "dsh") and "/" not in model:  # both split it at "/"
             raise rooms.ApiError(400, "bad_request", "model: a non-empty name (opencode, dsh: <provider>/<model>)")
 
@@ -1185,6 +1203,8 @@ class Hub:
                 self.engine.drivers[vendor] = DshDriver(self.engine, self.state, self.cfg)
             elif vendor == "agy":
                 self.engine.drivers[vendor] = AgyDriver(self.engine, self.state, self.cfg)
+            elif vendor == "t3":
+                self.engine.drivers[vendor] = T3Driver(self.engine, self.state, self.cfg)
         self.engine.call(add)
 
     def _token_of(self, mid: str) -> str:

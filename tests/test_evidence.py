@@ -427,3 +427,198 @@ def test_zero_count_failure_lines_are_not_failures():
         assert _mismatch(Call("shell", "npm test", None, False, out), it) is None, out
     for out in ("ℹ tests 34\nℹ pass 33\nℹ fail 1\n", "FAIL src/a.test.js", "1 failed, 11 passed"):
         assert _mismatch(Call("shell", "npm test", None, False, out), it), out
+
+
+def test_t3_bridge_events(tmp_path):
+    lines = [
+        {"event": "run_started", "threadId": "xmuse-c1-t1", "runId": "r1"},
+        {"event": "turn_item", "item": {"id": "c1", "type": "command_execution", "status": "completed",
+                                        "input": "python -m pytest -q tests/test_a.py", "output": "3 passed",
+                                        "exitCode": 0, "outputIndicatesFailure": False}},
+        {"event": "turn_item", "item": {"id": "c2", "type": "command_execution", "status": "completed",
+                                        "input": "pytest tests/bad.py", "output": "1 failed",
+                                        "exitCode": 1, "outputIndicatesFailure": True}},
+        {"event": "turn_item", "item": {"id": "c3", "type": "command_execution", "status": "completed",
+                                        "input": "make lint", "output": "lint err",
+                                        "exitCode": None, "outputIndicatesFailure": True}},
+        {"event": "turn_item", "item": {"id": "c4", "type": "command_execution", "status": "completed",
+                                        "input": "pytest tests/withheld.py", "output": "",
+                                        "outputOmitted": True, "exitCode": None, "outputIndicatesFailure": False}},
+        {"event": "turn_item", "item": {"id": "c5", "type": "command_execution", "status": "completed",
+                                        "input": "pytest tests/tail.py | tail", "output": "3 failed, 1 passed",
+                                        "outputOmitted": False, "exitCode": None, "outputIndicatesFailure": False}},
+        {"event": "turn_item", "item": {"id": "f1", "type": "file_change", "status": "completed",
+                                        "fileName": "src/a.py",
+                                        "changes": [{"operation": "update", "path": "src/a.py"},
+                                                    {"operation": "create", "path": "src/b.py"}]}},
+        {"event": "turn_item", "item": {"id": "f2", "type": "file_change", "status": "completed",
+                                        "fileName": "src/fallback.py", "changes": []}},
+        {"event": "turn_item", "item": {"id": "f3", "type": "file_change", "status": "failed",
+                                        "fileName": "src/denied.py", "changes": []}},
+    ]
+    ok = lambda *items: verdict(tmp_path, "t3_bridge", lines, *items)  # noqa: E731
+    assert ok(ev("test", "pytest -q tests/test_a.py", "passed")) == ("verified", [])
+    assert ok(ev("test", "pytest tests/bad.py", "passed"))[0] == "unverified"
+    assert ok(ev("test", "pytest tests/bad.py", "exit 1")) == ("verified", [])
+    assert "tool reported an error" in ok(ev("command", "make lint", "ok"))[1][0]
+    assert "missing or truncated" in ok(ev("test", "pytest tests/withheld.py", "passed"))[1][0]
+    assert "output shows failures" in ok(ev("test", "pytest tests/tail.py | tail", "passed"))[1][0]
+    for path in ("src/a.py", "src/b.py", "src/fallback.py"):
+        assert ok(ev("diff", path)) == ("verified", []), path
+    assert "not written in this turn" in ok(ev("diff", "src/denied.py"))[1][0]
+    # run_started alone yields an empty call list (not transcript unavailable)
+    st, probs = verdict(tmp_path, "t3_bridge", [{"event": "run_started", "threadId": "t", "runId": "r"}],
+                        ev("test", "pytest", "passed"))
+    assert st == "unverified" and "not run in this turn" in probs[0]
+
+
+def test_review_gate_skips_when_reviewer_already_reviewed_chain(make):
+    h = make([("dev", "dsh", FG), ("rev", "dsh", FG)])
+    roster(h, rev="reviewer")
+    conn = h.conn()
+    # Peer-initiated review on one chain: dev hands off to rev, rev explicitly accepts (done next=none),
+    # dev wraps up with done(next=none) without running writes or shell commands.
+    first = h.send("dev", "implement hello.py")
+    chain_id = h.q("select chain_id from messages where id=?", first["id"])[0]["chain_id"]
+    with db.tx(conn):
+        t1 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                          ("dev", chain_id, "t3_bridge", "running", db.now())).lastrowid
+    h.tool("dev", "xmuse_send", to="rev", body="please review hello.py", kind="handoff",
+           why={"what": "hello.py", "why": "requested", "tradeoff": "none", "open_questions": "none",
+                "next_action": "review"})
+    done(h, "dev", summary="handed off", next="rev")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t1))
+        t2 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                          ("rev", chain_id, "t3_bridge", "running", db.now())).lastrowid
+    h.tool("rev", "xmuse_send", to="dev", body="Approved: looks good.")
+    done(h, "rev", summary="approved", next="none")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t2))
+        t3 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                          ("dev", chain_id, "t3_bridge", "running", db.now())).lastrowid
+    (h.state / "runs").mkdir(exist_ok=True)
+    (h.state / "runs" / f"turn-{t3}.jsonl").write_text(
+        json.dumps({"event": "run_started", "threadId": "t", "runId": "r3"}) + "\n", encoding="utf-8")
+    out = done(h, "dev", summary="all done after approval", next="none")
+    assert "review" not in out and handoffs(h) == []
+
+
+def test_review_gate_does_not_skip_on_rejection_shell_edit_or_missing_log(make):
+    # (a) Reviewer rejects without done(next=none); dev calls done(next=none) without writes -> must review
+    h = make([("dev", "dsh", FG), ("rev", "dsh", FG)])
+    roster(h, rev="reviewer")
+    conn = h.conn()
+    first = h.send("dev", "implement hello.py")
+    chain = h.q("select chain_id from messages where id=?", first["id"])[0]["chain_id"]
+    with db.tx(conn):
+        t_rev = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                             ("rev", chain, "t3_bridge", "running", db.now())).lastrowid
+    h.tool("rev", "xmuse_send", to="dev", body="REJECT: line 2 is wrong, please fix.")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_rev))
+        t_dev = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                             ("dev", chain, "t3_bridge", "running", db.now())).lastrowid
+    (h.state / "runs").mkdir(exist_ok=True)
+    (h.state / "runs" / f"turn-{t_dev}.jsonl").write_text(
+        json.dumps({"event": "run_started", "threadId": "t", "runId": "r"}) + "\n", encoding="utf-8")
+    out = done(h, "dev", summary="I think it is fine", next="none")
+    assert out["review"] == "rev" and len(handoffs(h)) == 1
+
+    # (b) Reviewer accepts with done(next=none), then dev edits via shell (`sed -i`) -> must re-review
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_dev))
+        t_rev2 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                              ("rev", chain, "t3_bridge", "running", db.now())).lastrowid
+    done(h, "rev", summary="accepted", next="none")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_rev2))
+        t_sh = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                            ("dev", chain, "t3_bridge", "running", db.now())).lastrowid
+    (h.state / "runs" / f"turn-{t_sh}.jsonl").write_text("\n".join([
+        json.dumps({"event": "run_started", "threadId": "t", "runId": "r2"}),
+        json.dumps({"event": "turn_item", "item": {"id": "c", "type": "command_execution", "status": "completed",
+                                                   "input": "sed -i 's/a/b/' hello.py", "output": "", "exitCode": 0}}),
+    ]) + "\n", encoding="utf-8")
+    out2 = done(h, "dev", summary="tweaked via sed", next="none")
+    assert out2["review"] == "rev" and len(handoffs(h)) == 2
+
+    # (c) Reviewer accepts with done(next=none), foreground dev has no turn log -> must re-review
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_sh))
+        t_rev3 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                              ("rev", chain, "dsh", "running", db.now())).lastrowid
+    done(h, "rev", summary="accepted again", next="none")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_rev3))
+        conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                     ("dev", chain, "dsh", "running", db.now()))
+    out3 = done(h, "dev", summary="no log available", next="none")
+    assert out3["review"] == "rev" and len(handoffs(h)) == 3
+
+
+def test_review_gate_rereviews_when_code_changes_after_feedback(make):
+    h = make([("dev", "dsh", FG), ("rev", "dsh", FG)])
+    roster(h, rev="reviewer")
+    conn = h.conn()
+    first = h.send("dev", "implement hello.py")
+    chain_id = h.q("select chain_id from messages where id=?", first["id"])[0]["chain_id"]
+    with db.tx(conn):
+        t_rev = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                             ("rev", chain_id, "t3_bridge", "running", db.now())).lastrowid
+    h.tool("rev", "xmuse_send", to="dev", body="Bug on line 2, please fix.")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t_rev))
+        t_fix = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                             ("dev", chain_id, "t3_bridge", "running", db.now())).lastrowid
+    (h.state / "runs").mkdir(exist_ok=True)
+    (h.state / "runs" / f"turn-{t_fix}.jsonl").write_text("\n".join([
+        json.dumps({"event": "run_started", "threadId": "t", "runId": "r_fix"}),
+        json.dumps({"event": "turn_item", "item": {"id": "f1", "type": "file_change", "status": "completed",
+                                                   "fileName": "hello.py", "changes": []}}),
+    ]) + "\n", encoding="utf-8")
+    out = done(h, "dev", summary="fixed bug", next="none")
+    assert out["review"] == "rev" and len(handoffs(h)) == 1
+
+
+def test_review_gate_rereviews_foreground_agent_after_hub_review_rejection(make):
+    h = make([("dev", "dsh", FG), ("rev", "dsh", FG)])
+    roster(h, rev="reviewer")
+    conn = h.conn()
+    first = h.send("dev", "build it")
+    chain_id = h.q("select chain_id from messages where id=?", first["id"])[0]["chain_id"]
+    with db.tx(conn):
+        t1 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                          ("dev", chain_id, "dsh", "running", db.now())).lastrowid
+    out1 = done(h, "dev", summary="first pass", next="none")
+    assert out1["review"] == "rev" and len(handoffs(h)) == 1
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t1))
+        t2 = conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                          ("rev", chain_id, "dsh", "running", db.now())).lastrowid
+    h.tool("rev", "xmuse_send", to="dev", body="Needs error handling.")
+    with db.tx(conn):
+        conn.execute("update turns set state='succeeded', ended_at=? where id=?", (db.now(), t2))
+        conn.execute("insert into turns(agent_id, chain_id, adapter, state, started_at) values(?,?,?,?,?)",
+                     ("dev", chain_id, "dsh", "running", db.now()))
+    out2 = done(h, "dev", summary="added error handling", next="none")
+    assert out2["review"] == "rev" and len(handoffs(h)) == 2
+
+
+def test_t3_partial_command_output_does_not_back_a_pass_claim(tmp_path):
+    def item(**kw):
+        return {"event": "turn_item", "item": {"id": "c", "type": "command_execution", "status": "completed",
+                                               "input": "pytest -q", "exitCode": None, **kw}}
+
+    def ok(line, result):
+        return verdict(tmp_path, "t3_bridge", [line], ev("test", "pytest -q", result))
+
+    cut = "\n… output truncated for transport"  # T3 keeps the head of a long output, then this marker
+    st, probs = ok(item(output="", outputOmitted=True), "passed")  # withheld, and the bridge could not fetch it
+    assert st == "unverified" and "missing or truncated" in probs[0]
+    st, probs = ok(item(output="collected 900 items" + cut, outputTruncated=True), "passed")  # summary cut off
+    assert st == "unverified" and "missing or truncated" in probs[0]
+    st, probs = ok(item(output="3 failed" + cut, outputTruncated=True), "passed")  # failures in the head still count
+    assert st == "unverified" and "output shows failures" in probs[0]
+    assert ok(item(output="5 passed"), "passed") == ("verified", [])  # fetched in full
+    assert ok(item(output="x" + cut, outputTruncated=True, exitCode=0), "passed") == ("verified", [])  # exit known

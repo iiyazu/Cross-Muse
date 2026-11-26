@@ -74,7 +74,9 @@ receiver's exact next step).
 - Requesting: mention the reviewer, say what changed and how you verified it (command and result).
 <!-- info:end -->
 - Reviewing: read the code and run the tests yourself; reply with findings (file:line, what is wrong, fix) or a plain
-  approval. After fixing findings, tell the reviewer what changed; once approved, the implementer reports the result.
+  approval. When you approve and nothing is left to fix, end your turn with `xmuse_done(next: none)`: the implementer
+  can then wrap up without another review round (`next: <implementer>` reads as "still open"). After fixing findings,
+  tell the reviewer what changed; once approved, the implementer reports the result.
 
 ## Exit check (every woken turn)
 
