@@ -401,7 +401,8 @@ class T3Driver:
         """MCP only: T3 answers permission requests itself, and xmuse's vendor hooks would fire inside T3's
         sessions and read as a person at the keyboard. Claude reads the project .mcp.json (the Agent SDK loads
         every settings source when T3 sets none); Antigravity reads project plugins even under T3's private
-        GEMINI_HOME; Codex keeps the user's CODEX_HOME, so its config is left to the user."""
+        GEMINI_HOME; OpenCode reads project opencode.json on the first prompt (code-mode tools); Codex keeps
+        the user's CODEX_HOME, so its config is left to the user."""
         ws = Path(db.settings(agent).get("cwd") or ws)
         instance = (agent.get("model") or "").partition("/")[0]
         server = {"command": "node", "args": [str(SHIM)],
@@ -426,6 +427,22 @@ class T3Driver:
             (plug / "mcp_config.json").write_text(json.dumps({"mcpServers": {"xmuse": server}}, indent=2) + "\n",
                                                   encoding="utf-8")
             out += [plug / "plugin.json", plug / "mcp_config.json"]
+        elif instance.startswith("opencode"):
+            oc_server = {"type": "local", "command": ["node", str(SHIM)],
+                         "environment": {"XMUSE_STATE": str(state), "XMUSE_AGENT": agent["id"]}}
+            oc_allow = {"action": "xmuse_*", "resource": "*", "effect": "allow"}
+
+            def patch_oc(d):
+                d.setdefault("$schema", "https://opencode.ai/config.json")
+                d.setdefault("mcp", {}).setdefault("servers", {})["xmuse"] = oc_server
+                rules = d.setdefault("permissions", [])
+                if isinstance(rules, list) and not any(
+                    isinstance(r, dict) and r.get("action") == "xmuse_*" and r.get("effect") == "allow"
+                    for r in rules
+                ):
+                    rules.insert(0, oc_allow)
+            _merge_json(ws / "opencode.json", patch_oc)
+            out.append(ws / "opencode.json")
         else:
             log.warning("t3 member %s on instance %r: no project-level MCP config written; add the xmuse shim to "
                         "that provider's own config", agent["id"], instance)

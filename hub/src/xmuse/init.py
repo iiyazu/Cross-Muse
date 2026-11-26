@@ -236,17 +236,26 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
         except ValueError as e:
             raise SystemExit(str(e))
     slot_info = config.mcp_slot(vendor, m_check)
-    if slot_info is not None:  # project-level MCP config carries one identity per directory (claude, agy, t3)
+    if slot_info is not None:  # project-level MCP config carries one identity per directory (claude, agy, opencode, t3)
         slot, cfg_name = slot_info
-        here = (claude.config_dir(ws, {"settings": json.dumps(settings)}) if vendor == "claude"
-                else db.workdir({"settings": json.dumps(settings)}, ws)).resolve()
+
+        def _slot_dir(v: str, a: dict) -> Path:
+            if v == "claude":
+                return claude.config_dir(ws, a).resolve()
+            if v == "opencode":
+                return ws.resolve()  # native opencode.write_config always writes workspace opencode.json
+            return db.workdir(a, ws).resolve()
+
+        here = _slot_dir(vendor, {"settings": json.dumps(settings)})
         for o in db.rows(conn.execute("select * from agents where removed=0 and id!=?", (agent_id,))):
             o_info = config.mcp_slot(o["vendor"], o.get("model"))
             if o_info is None or o_info[0] != slot:
                 continue
             if slot == "antigravity" and vendor == "agy" and o["vendor"] == "agy":
                 continue  # multiple sidebar agy sessions share a workspace (test_agy_join)
-            o_dir = (claude.config_dir(ws, o) if o["vendor"] == "claude" else db.workdir(o, ws)).resolve()
+            if slot == "opencode" and vendor == "opencode" and o["vendor"] == "opencode":
+                continue  # native opencode puts identity in OPENCODE_CONFIG and shares workspace opencode.json (T12)
+            o_dir = _slot_dir(o["vendor"], o)
             if o_dir == here:
                 model_flag = f" --model {m_check}" if vendor == "t3" else ""
                 raise SystemExit(

@@ -136,8 +136,12 @@ T3_AGY_FALLBACK = ("If call_mcp_tool cannot reach xmuse_xmuse yet (its tools con
 
 def tools_hint(agent: dict, fresh: bool) -> str | None:
     vendor = agent.get("vendor", "")
-    if vendor == "t3" and (agent.get("model") or "").partition("/")[0].startswith("antigravity"):
-        return AGY_TOOLS + " " + T3_AGY_FALLBACK.format(bin=REPO / "bin" / "xmuse", id=agent["id"])
+    if vendor == "t3":
+        inst = (agent.get("model") or "").partition("/")[0]
+        if inst.startswith("antigravity"):
+            return AGY_TOOLS + " " + T3_AGY_FALLBACK.format(bin=REPO / "bin" / "xmuse", id=agent["id"])
+        if inst.startswith("opencode"):
+            return OPENCODE_TOOLS if fresh else None
     return VENDOR_TOOLS.get(vendor) if fresh or vendor in EVERY_WAKE else None
 
 

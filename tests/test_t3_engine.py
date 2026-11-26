@@ -482,3 +482,80 @@ def test_an_antigravity_member_gets_the_agy_hint_and_a_warmup_on_a_new_thread(ma
     for c in (g_new, g_next):  # every wake: a cold ACP process (T3 restart, force stop) can meet any of them
         assert "call_mcp_tool" in c["text"] and "xmuse_xmuse" in c["text"] and "tool --agent g1 done" in c["text"]
     assert "call_mcp_tool" not in c_new["text"]
+
+
+def test_write_config_for_t3_opencode_preserves_other_keys_and_sets_xmuse(tmp_path):
+    from xmuse.config import SHIM
+
+    ws, state = tmp_path / "ws", tmp_path / "state"
+    ws.mkdir()
+    (ws / "opencode.json").write_text(json.dumps({
+        "mcp": {"servers": {"other": {"type": "local", "command": ["x"]}}},
+        "permissions": [{"action": "edit", "resource": "*", "effect": "allow"}],
+        "custom": 42,
+    }), encoding="utf-8")
+    agent = {"id": "o1", "model": "opencode/opencode-go/muse-spark-1.3-contributor", "settings": "{}"}
+    written = t3.T3Driver.write_config(ws, agent, state)
+    assert written == [ws / "opencode.json"]
+    cfg = json.loads((ws / "opencode.json").read_text(encoding="utf-8"))
+    assert cfg["custom"] == 42 and cfg["$schema"] == "https://opencode.ai/config.json"
+    assert set(cfg["mcp"]["servers"]) == {"other", "xmuse"}
+    assert cfg["mcp"]["servers"]["xmuse"] == {
+        "type": "local", "command": ["node", str(SHIM)],
+        "environment": {"XMUSE_STATE": str(state), "XMUSE_AGENT": "o1"},
+    }
+    assert {"action": "xmuse_*", "resource": "*", "effect": "allow"} in cfg["permissions"]
+    assert {"action": "edit", "resource": "*", "effect": "allow"} in cfg["permissions"]
+    # Idempotent: re-running does not duplicate the xmuse_* rule
+    t3.T3Driver.write_config(ws, agent, state)
+    cfg2 = json.loads((ws / "opencode.json").read_text(encoding="utf-8"))
+    assert sum(1 for r in cfg2["permissions"] if r.get("action") == "xmuse_*") == 1
+
+
+def test_t3_opencode_member_gets_code_mode_hint_without_warmup(make, tmp_path):
+    assert t3.split_model("opencode/opencode-go/muse-spark-1.3-contributor") == (
+        "opencode", "opencode-go/muse-spark-1.3-contributor")
+    h = t3_make(make, tmp_path)
+    h.add_raw("o1", "t3", {"model": "opencode/opencode-go/muse-spark-1.3-contributor"})
+    plan(h, {}, {})
+    for text in ("ping", "again"):
+        h.send("o1", text)
+        h.wait_quiet()
+    first, second = calls(h)
+    assert (first["instanceId"], first["model"]) == ("opencode", "opencode-go/muse-spark-1.3-contributor")
+    assert first["warmup"] is None and second["warmup"] is None
+    assert "code-mode tools" in first["text"] and "tools.xmuse.xmuse_send" in first["text"]
+    assert "code-mode tools" not in second["text"]
+
+
+def test_t3_opencode_and_native_opencode_slot_collision_is_symmetric(tmp_path, monkeypatch):
+    import pytest
+    from xmuse import init as xinit
+
+    monkeypatch.setenv("XMUSE_STATE_ROOT", str(tmp_path / "state"))
+    # Order 1: native opencode -> t3 opencode in same dir fails; separate --cwd succeeds
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    sub1 = ws1 / "sub"
+    sub1.mkdir()
+    st1 = xinit.init(ws1)
+    xinit.add_agent(st1, "oc1", "opencode")
+    xinit.add_agent(st1, "oc2", "opencode")  # multiple native opencode in one dir stay allowed (T12)
+    with pytest.raises(SystemExit) as e1:
+        xinit.add_agent(st1, "t3o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
+    assert "opencode.json" in str(e1.value)
+    xinit.add_agent(st1, "t3o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor",
+                    settings={"cwd": str(sub1)})
+    assert (sub1 / "opencode.json").is_file() and "XMUSE_AGENT" not in (ws1 / "opencode.json").read_text(encoding="utf-8")
+
+    # Order 2: t3 opencode -> native opencode or second t3 opencode in same dir fails
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    st2 = xinit.init(ws2)
+    xinit.add_agent(st2, "t3o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
+    with pytest.raises(SystemExit) as e2:
+        xinit.add_agent(st2, "oc1", "opencode")
+    assert "opencode.json" in str(e2.value)
+    with pytest.raises(SystemExit) as e3:
+        xinit.add_agent(st2, "t3o2", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
+    assert "opencode.json" in str(e3.value)

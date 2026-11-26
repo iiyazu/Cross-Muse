@@ -170,3 +170,35 @@ def test_t3_workspace_doctor_reports_missing_config_broken_mcp_and_slot_collisio
     assert c["agent c1"].level == "FAIL" and "not this agent" in c["agent c1"].detail
     assert c["agent g1"].level == "FAIL" and "plugin.json missing" in c["agent g1"].detail
     assert c["instances"].level == "FAIL" and "c1, c2" in c["instances"].fix
+
+
+def test_t3_opencode_doctor_checks_config_and_slot_collision(ws):
+    from xmuse import db
+
+    state = xinit.init(ws)
+    xinit.add_agent(state, "o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
+    c = by_name(doctor.workspace(state))
+    assert c["agent o1"].level == "ok" and "opencode.json current" in c["agent o1"].detail
+    assert c["instances"].level == "ok"
+
+    # Break opencode.json (wrong agent + missing xmuse_* allow rule)
+    (ws / "opencode.json").write_text(json.dumps({
+        "mcp": {"servers": {"xmuse": {"type": "local", "command": ["node", "other"],
+                                      "environment": {"XMUSE_STATE": str(state), "XMUSE_AGENT": "wrong"}}}},
+        "permissions": [],
+    }), encoding="utf-8")
+    c2 = by_name(doctor.workspace(state))
+    assert c2["agent o1"].level == "FAIL"
+    assert "not this agent" in c2["agent o1"].detail
+    assert "missing xmuse_* allow rule" in c2["agent o1"].detail
+
+    # Inject a native opencode agent in the same workspace -> symmetric slot collision
+    conn = db.connect(state / "hub.db")
+    try:
+        with db.tx(conn):
+            conn.execute("insert into agents(id, vendor, model, family, role, settings, token_digest, created_at) "
+                         "values('oc1', 'opencode', 'opencode-go/muse-spark-1.3-contributor', 'opencode', '', '{}', 'x', 0)")
+    finally:
+        conn.close()
+    c3 = by_name(doctor.workspace(state))
+    assert c3["instances"].level == "FAIL" and "o1, oc1" in c3["instances"].fix and "opencode.json" in c3["instances"].fix

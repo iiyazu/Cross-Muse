@@ -83,17 +83,21 @@ def family(vendor: str, model: str | None) -> str:
 
 def mcp_slot(vendor: str, model: str | None = None) -> tuple[str, str] | None:
     """Which single-identity project MCP config file a member writes in its workdir: (slot_name, file_label) or None.
-    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/t3."""
+    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/opencode/t3."""
     if vendor == "claude":
         return ("claude", ".mcp.json")
     if vendor == "agy":
         return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+    if vendor == "opencode":
+        return ("opencode", "opencode.json")
     if vendor == "t3":
         inst = (model or "").partition("/")[0]
         if inst.startswith("claude"):
             return ("claude", ".mcp.json")
         if inst.startswith("antigravity"):
             return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+        if inst.startswith("opencode"):
+            return ("opencode", "opencode.json")
     return None
 
 REPO = Path(__file__).resolve().parents[3]

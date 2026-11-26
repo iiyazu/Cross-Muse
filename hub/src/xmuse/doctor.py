@@ -316,6 +316,29 @@ def _agent_files(ws: Path, state: Path, a: dict) -> list[Check]:
                           f"t3 ({instance}/{slug}): " + ("; ".join(problems) if problems else
                                                          f".agents/plugins/xmuse current{where}"),
                           fix if problems else "")]
+        if instance.startswith("opencode"):
+            oc = d / "opencode.json"
+            try:
+                raw = json.loads(oc.read_text(encoding="utf-8"))
+                srv = raw["mcp"]["servers"]["xmuse"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return [Check("FAIL", f"agent {a['id']}", f"t3 ({instance}/{slug}): {oc} has no xmuse server", fix)]
+            env = srv.get("environment") if isinstance(srv, dict) else None
+            flat = " ".join(_strings(srv))
+            rules = raw.get("permissions") if isinstance(raw, dict) else None
+            allowed = isinstance(rules, list) and any(
+                isinstance(r, dict) and r.get("action") == "xmuse_*" and r.get("effect") == "allow"
+                for r in rules)
+            problems = [p for p, bad in ((f"not this agent ({a['id']})",
+                                          not isinstance(env, dict) or env.get("XMUSE_AGENT") != a["id"]),
+                                         ("points at another state dir",
+                                          not isinstance(env, dict) or env.get("XMUSE_STATE") != str(state)),
+                                         ("shim path is not this checkout's", str(config.SHIM) not in flat),
+                                         ("opencode.json missing xmuse_* allow rule", not allowed)) if bad]
+            return [Check("FAIL" if problems else "ok", f"agent {a['id']}",
+                          f"t3 ({instance}/{slug}): " + ("; ".join(problems) if problems else
+                                                         f"opencode.json current{where}"),
+                          fix if problems else "")]
         return [Check("ok", f"agent {a['id']}", f"t3 ({instance}/{slug}): provider MCP config managed externally{where}")]
     # adapters import lazily: doctor must still run when a dependency they need (zstandard) is missing
     if a["vendor"] == "opencode":
@@ -378,9 +401,11 @@ def _instances(ws: Path, agents: list[dict]) -> Check:
         by.setdefault(a["vendor"], []).append(a["id"])
         slot = _mcp_slot(a)
         if slot:
-            slots.setdefault((slot, db.workdir(a, ws).resolve()), []).append(a)
+            d = ws.resolve() if a["vendor"] == "opencode" else db.workdir(a, ws).resolve()
+            slots.setdefault((slot, d), []).append(a)
     shared = {k: [a["id"] for a in mems] for k, mems in slots.items()
-              if len(mems) > 1 and not all(a["vendor"] == "agy" for a in mems)}
+              if len(mems) > 1 and not all(a["vendor"] == "agy" for a in mems)
+              and not all(a["vendor"] == "opencode" for a in mems)}
     return Check("FAIL" if shared else "ok", "instances",
                  ", ".join(f"{v} x{len(ids)} ({', '.join(ids)})" for v, ids in sorted(by.items())),
                  "one member per project MCP config directory: " + "; ".join(
