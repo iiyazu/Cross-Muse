@@ -4,7 +4,9 @@
 // lands on the same thread and the same run instead of starting another.
 //
 // request: {port, tokenFile, workspace, threadId|null, threadIdForNew, instanceId, model, runtimeMode, title,
-//           commandId, messageId, text, timeoutSec}
+//           commandId, messageId, text, timeoutSec, warmup|null}
+//           warmup: a new thread opens with this message and `text` is queued right behind it, so the task is the
+//           ACP process's second prompt (Antigravity gets a plugin's MCP tools only from the second; probe 2026-11-26)
 //       |  {action: "stop", port, tokenFile, threadId}
 //       |  {action: "approve", port, tokenFile, threadId, requestId, decision, commandId}
 // events:  {event: "run_started", threadId, runId}
@@ -74,10 +76,25 @@ const work = (c: any) =>
         runtimeMode: req.runtimeMode ?? "full-access",
         interactionMode: "default",
         workspaceStrategy: { type: "root" },
-        initialMessage: { messageId: req.messageId, text: req.text, attachments: [] },
+        initialMessage: req.warmup
+          ? { messageId: `${req.messageId}-warmup`, text: req.warmup, attachments: [] }
+          : { messageId: req.messageId, text: req.text, attachments: [] },
       });
       threadId = launched.threadId;
       progress.threadId = threadId;
+      if (req.warmup) {
+        yield* c["orchestration.dispatchCommand"]({
+          type: "message.dispatch",
+          commandId: req.commandId,
+          threadId,
+          messageId: req.messageId,
+          text: req.text,
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+        });
+      }
     } else {
       if (req.runtimeMode) {
         const cur: any = yield* c["orchestration.getThreadProjection"]({ threadId });

@@ -466,3 +466,19 @@ def test_a_restart_expires_the_approvals_of_the_run_it_stops(make, tmp_path):
         assert conn.execute("select 1 from messages where kind='notice' and body like '%req-run%'").fetchone()
     finally:
         restarted.lock.close()
+
+
+def test_an_antigravity_member_gets_the_agy_hint_and_a_warmup_on_a_new_thread(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    h.add_raw("g1", "t3", {"model": "antigravity/gemini-3.8-flash"})  # another plugin slot: no init check needed here
+    plan(h, {}, {}, {})
+    for to, text in (("g1", "ping"), ("g1", "again"), ("c1", "ping")):
+        h.send(to, text)
+        h.wait_quiet()
+    g_new, g_next, c_new = calls(h)
+    # only a new Antigravity thread opens with the warm-up (its ACP process has the MCP tools from the second prompt)
+    assert g_new["warmup"] == t3.WARMUP and g_next["warmup"] is None and c_new["warmup"] is None
+    assert g_new["threadId"] is None and g_next["threadId"] == g_new["threadIdForNew"]
+    for c in (g_new, g_next):  # every wake: a cold ACP process (T3 restart, force stop) can meet any of them
+        assert "call_mcp_tool" in c["text"] and "xmuse_xmuse" in c["text"] and "tool --agent g1 done" in c["text"]
+    assert "call_mcp_tool" not in c_new["text"]

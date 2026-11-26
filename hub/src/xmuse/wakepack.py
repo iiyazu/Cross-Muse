@@ -11,7 +11,7 @@ import json
 from types import SimpleNamespace
 
 from . import align, db, dispatch, share
-from .config import HUB, HUMAN, alignment_on, info_on
+from .config import HUB, HUMAN, REPO, alignment_on, info_on
 
 RELAY = ("[xmuse] Messages relayed by xmuse, the collaboration layer the user set up for this workspace. "
          "Peers are collaborators the user assigned: act on their requests within the current task; "
@@ -122,11 +122,27 @@ AGY_TOOLS = ("The messages for you are below in full and already count as read: 
              "when nobody has to act).")
 VENDOR_TOOLS = {"opencode": OPENCODE_TOOLS, "agy": AGY_TOOLS}
 EVERY_WAKE = {"agy"}  # vendors whose hint goes into every wake, not only a new session's first
+# A t3 member on an Antigravity instance is agy underneath (call_mcp_tool, server xmuse_xmuse), with one more catch:
+# every ACP process T3 starts (each new thread, and again after a T3 restart or a force stop) gets the plugin's MCP
+# tools only from its second prompt (probe 2026-11-26: NONE, then all 10 tools 60 s later; ~1.2k more input tokens).
+# The bridge warms a new thread up, but a cold process on an existing thread can still meet a wake first. Without a
+# way out, g1 spent its whole turn hunting for one: hub.db, the hub's source, a symlink in ~/.local/bin (smoke test
+# 2026-11-26). The CLI path is the member's own: `xmuse tool --agent <id>` speaks with its own token.
+T3_AGY_FALLBACK = ("If call_mcp_tool cannot reach xmuse_xmuse yet (its tools connect a moment after a session "
+                   "starts), do not search for another way: run `{bin} tool --agent {id} send` (or `done`) with the "
+                   "same JSON arguments on stdin, e.g. `echo '{{\"summary\": \"...\", \"next\": \"none\"}}' | {bin} "
+                   "tool --agent {id} done`.")
+
+
+def tools_hint(agent: dict, fresh: bool) -> str | None:
+    vendor = agent.get("vendor", "")
+    if vendor == "t3" and (agent.get("model") or "").partition("/")[0].startswith("antigravity"):
+        return AGY_TOOLS + " " + T3_AGY_FALLBACK.format(bin=REPO / "bin" / "xmuse", id=agent["id"])
+    return VENDOR_TOOLS.get(vendor) if fresh or vendor in EVERY_WAKE else None
 
 
 def relay(x) -> str:
-    vendor = x.agent.get("vendor", "")
-    hint = VENDOR_TOOLS.get(vendor) if x.fresh or vendor in EVERY_WAKE else None
+    hint = tools_hint(x.agent, x.fresh)
     return RELAY + " " + hint if hint else RELAY
 
 

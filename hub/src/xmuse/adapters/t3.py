@@ -40,6 +40,11 @@ from .base import Presence, TurnEnd, TurnSpec, Usage
 log = logging.getLogger(__name__)
 
 TERMINAL_FRESH = ("Failed to load orchestration V2 thread", "Thread not found")
+# Antigravity gets a plugin's MCP tools only from the second prompt of each ACP process T3 starts (probe 2026-11-26),
+# so a new thread opens with this, and the wake goes in right behind it (queue_after_active) as the second prompt.
+# Its tokens are not counted in the turn's usage (the bridge reports the wake's run only).
+WARMUP = ("[xmuse] Warm-up: this message only gives your tools time to connect; your task arrives in the next "
+          "message. Reply with the single word READY. Do not run commands or call tools.")
 RUNTIME_MODES = ("full-access", "approval-required", "auto-accept-edits", "auto")
 APPROVAL_DECISIONS = {"once": "accept", "always": "acceptAlways", "reject": "decline"}
 
@@ -240,7 +245,8 @@ class T3Headless:
                 "threadId": spec.session, "threadIdForNew": f"xmuse-{uid}-{spec.agent['id']}-t{spec.turn_id}",
                 "instanceId": instance, "model": slug, "runtimeMode": t["runtime_mode"],
                 "title": f"xmuse {spec.agent['id']}", "commandId": f"xmuse:{uid}:turn:{spec.turn_id}",
-                "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"])}
+                "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"]),
+                "warmup": WARMUP if spec.session is None and instance.startswith("antigravity") else None}
 
     def start(self, spec: TurnSpec) -> dict:
         # Track the deterministic thread id even on a member's first turn so interrupt() can forceStopThread in T3.
