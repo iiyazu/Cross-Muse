@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import agents, align, api, audit, auth, config, db, dispatch, hublock, mail, memoryos, otel, peer, preset, registry
-from . import share, threads
+from . import share, snapshot, threads
 from . import wakepack
 from . import otel_remote
 from . import room as rooms
@@ -188,6 +188,18 @@ class Hub:
                                      via=agent, user_said=args["user_said"])
             return out
         return mail.whoami(conn, agent, str(self.ws))
+
+    def snapshot(self, agent: str, body: dict, session: str | None = None):
+        """POST /v1/snapshot (F2b): what a t3 member has lost when T3 put it in a new native session inside the same T3
+        thread, cut to body["budget_chars"] (snapshot.py). Reads only; no wake, no watermark."""
+        self.check_session(agent, session)
+        budget = body.get("budget_chars")
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise ToolError("invalid_arguments", "budget_chars must be a non-negative integer")
+        a = db.row(self.db().execute("select * from agents where id=? and removed=0", (agent,)))
+        if a is None or a["vendor"] != "t3":
+            raise ToolError("invalid_arguments", "a snapshot is only for t3 members")
+        return snapshot.render(self.db(), self.cfg, a, str(db.workdir(a, self.ws)), budget)
 
     def hook(self, agent: str, body: dict):
         a = db.row(self.db().execute("select * from agents where id=?", (agent,)))

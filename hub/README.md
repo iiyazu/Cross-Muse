@@ -88,6 +88,12 @@ without a running turn, and other agents get `invalid_arguments`.
   `tokens/_signing.key` (`auth.py`; claims `iss=xmuse`, `sub`, `kind`, `iat`, `jti`, no expiry). hub.db still keeps
   each live token's sha256, so a re-issued or removed member's old token is refused. A hub that finds pre-JWT
   (`xmt_...`) token files re-issues them at start and logs who got one: restart those members' sessions.
+- `POST /v1/snapshot {budget_chars}` (a t3 member's token; F2b): `{result: {text, parts, truncated}}`, the xmuse context a
+  member lost when T3 put it in a new native session inside the same T3 thread (`snapshot.py`): tools hint, identity,
+  project brief, alignment view (recent messages only when alignment is off), audit flags, work in progress and the
+  latest messages of its own threads, without this turn's messages. Read only. `budget_chars` counts UTF-8 bytes of the
+  JSON string; whole parts and lines go by priority, `parts` says which, `text` is `""` when not even the head fits.
+  The fork's `XmuseHandoffSnapshot` layer calls it; a failure there means T3's own history is used.
 - `POST /v1/risk {command, cwd}` or `{paths}` (any agent token): `{why}` is why the auto approval policy sends this to
   the user, or null (`risk.py`, a tree-sitter-bash parse of the line). The Claude member gate (`hook.py PreToolUse`)
   and the agy gate (`.agents/xmuse-hook.py`) ask it and deny the call when the hub cannot answer. The workspace is the

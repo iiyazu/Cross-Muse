@@ -83,6 +83,10 @@ def build(hub) -> FastAPI:
     async def tool(name: str, request: Request):
         return await agent_call(request, lambda c, b, s, _: hub.tool(c, name, b.get("args", {}), s), False)
 
+    @app.post("/v1/snapshot")
+    async def snapshot(request: Request):
+        return await agent_call(request, lambda c, b, s, _: hub.snapshot(c, b, s), False)
+
     @app.post("/v1/hooks/{vendor}")
     async def hook(vendor: str, request: Request):
         if vendor not in ("claude", "dsh"):
