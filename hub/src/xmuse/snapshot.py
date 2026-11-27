@@ -110,7 +110,7 @@ def render(conn, cfg: dict, agent: dict, workspace: str, budget_chars: int) -> d
             pass
         if total() <= budget_chars:
             break
-    if total() > budget_chars:  # not even the head fits: nothing is better than half a sentence
+    if total() > budget_chars or len(parts()) == 1:  # nothing but the head fits: no snapshot is better than an empty one
         recent, dropped, cut = [], set(text), True
         body = ""
     else:

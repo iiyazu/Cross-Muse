@@ -108,6 +108,8 @@ def test_a_small_budget_drops_whole_parts_by_priority_and_never_a_half_line(make
     ids = [int(line.split()[1][1:]) for line in mid["text"].splitlines() if line.startswith("- #")]
     assert ids == sorted(ids) and max(ids) == max(int(line.split()[1][1:]) for line in full["text"].splitlines()
                                                     if line.startswith("- #"))  # the newest stay
+    head_only = snap(h, budget=snapshot.cost(HEAD) + 20)  # the head and no part of the room: nothing, not an empty promise
+    assert head_only["text"] == "" and head_only["truncated"] and not any(p["kept"] for p in head_only["parts"])
     tiny = snap(h, budget=40)
     assert tiny == {"text": "", "parts": tiny["parts"], "truncated": True}
     assert not any(p["kept"] for p in tiny["parts"])
