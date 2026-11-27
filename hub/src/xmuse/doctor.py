@@ -217,11 +217,11 @@ def workspace(state: Path) -> list[Check]:
     if not agents:
         out.append(Check("warn", "agents", "none yet", f"xmuse --ws {ws} agent add <id> --vendor claude|opencode|dsh|agy|t3"))
     else:
-        out.append(_instances(ws, agents))
+        out.append(_instances(ws, agents, cfg))
     for a in agents:
-        out += _agent_files(ws, state, a)
+        out += _agent_files(ws, state, a, cfg)
     if any(a["vendor"] == "t3" for a in agents) or cfg.get("t3"):
-        out += t3_checks(cfg, agents)
+        out += t3_checks(cfg, agents, state)
     if any(a["vendor"] == "dsh" for a in agents) and not _dsh_ws_ok(ws):
         out.append(Check("warn", "dsh workspace", f"{ws} is not on a Windows drive: dsh cannot write there",
                          "move the workspace under /mnt/<drive>/ (dsh members need it)"))
@@ -238,7 +238,7 @@ def _bundle_state(state: Path) -> str:
     return to_win(state)
 
 
-def _agent_files(ws: Path, state: Path, a: dict) -> list[Check]:
+def _agent_files(ws: Path, state: Path, a: dict, cfg: dict | None = None) -> list[Check]:
     fix = f"xmuse --ws {ws} agent add {a['id']} --vendor {a['vendor']}" + (
         " --desktop" if db.polled(a) else "") + (
         f" --model {a['model']}" if a["vendor"] == "t3" and a.get("model") else "") + (
@@ -275,6 +275,14 @@ def _agent_files(ws: Path, state: Path, a: dict) -> list[Check]:
         if not d.is_dir():
             return [Check("FAIL", f"agent {a['id']}", f"member directory {d} does not exist", fix)]
         where = f" in {d}" if d != ws else ""
+        if config.t3_mcp(cfg):  # T3's own MCP serves the xmuse tools: the directory must not list them a second time
+            left = [str(f) for f in (d / ".mcp.json", d / ".agents" / "plugins" / "xmuse" / "mcp_config.json",
+                                     d / "opencode.json") if _has_xmuse_server(f)]
+            return [Check("warn" if left else "ok", f"agent {a['id']}",
+                          f"t3 ({instance}/{slug}): " + (
+                              f"project-level xmuse MCP config left over ({', '.join(left)}): every xmuse tool would "
+                              f"show up twice" if left else f"xmuse tools come from T3's MCP, no project config{where}"),
+                          f"remove the xmuse server from {', '.join(left)}" if left else "")]
         if instance.startswith("claude"):
             mcp = d / ".mcp.json"
             try:
@@ -388,18 +396,29 @@ def _strings(o) -> list[str]:
     return []
 
 
-def _mcp_slot(a: dict) -> str | None:
+def _has_xmuse_server(f: Path) -> bool:
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict):
+        return False
+    servers = d.get("mcpServers") or (d.get("mcp") or {}).get("servers") or {}
+    return isinstance(servers, dict) and "xmuse" in servers
+
+
+def _mcp_slot(a: dict, cfg: dict | None = None) -> str | None:
     """Which single-identity project MCP config file a member writes in its workdir, if any."""
-    info = config.mcp_slot(a["vendor"], a.get("model"))
+    info = config.mcp_slot(a["vendor"], a.get("model"), cfg)
     return f"{info[0]} ({info[1]})" if info else None
 
 
-def _instances(ws: Path, agents: list[dict]) -> Check:
+def _instances(ws: Path, agents: list[dict], cfg: dict | None = None) -> Check:
     by: dict[str, list[str]] = {}
     slots: dict[tuple[str, Path], list[dict]] = {}
     for a in agents:
         by.setdefault(a["vendor"], []).append(a["id"])
-        slot = _mcp_slot(a)
+        slot = _mcp_slot(a, cfg)
         if slot:
             d = ws.resolve() if a["vendor"] == "opencode" else db.workdir(a, ws).resolve()
             slots.setdefault((slot, d), []).append(a)
@@ -413,13 +432,54 @@ def _instances(ws: Path, agents: list[dict]) -> Check:
                  + f"; give each its own: xmuse --ws {ws} agent add <id> --vendor <vendor> --cwd <dir>" if shared else "")
 
 
-def t3_checks(cfg: dict, agents: list[dict]) -> list[Check]:
-    """T3 Code executor checks (form 1b). Never reads or prints the token file's contents."""
+GENERATED_SCHEMAS = Path("src") / "xmuse" / "toolkit" / "xmuseToolSchemas.generated.ts"
+NOT_IN_T3 = {"xmuse_approve"}  # answered on T3's own approval cards, so the fork does not serve it
+
+
+def generated_tools(path: Path) -> dict[str, list[str]]:
+    """{tool name: required top-level parameters} from the fork's generated schema file (it is TypeScript, formatted
+    by one tool: each tool has `name: "x",` at 4 spaces and its inputSchema `required: [...]` at 6)."""
+    import re
+    text = path.read_text(encoding="utf-8")
+    out: dict[str, list[str]] = {}
+    parts = re.split(r'^    name: "([a-z_]+)",', text, flags=re.M)
+    for name, body in zip(parts[1::2], parts[2::2]):
+        m = re.search(r"^      required: \[([^\]]*)\]", body, flags=re.M)
+        out[name] = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+    return out
+
+
+def schema_drift(state: Path, bridge: Path) -> str | None:
+    """None when the room's tools.json and the fork's generated schemas agree on tool names and required parameters,
+    else what differs. The fork root is two levels above the bridge (apps/server/scripts/xmuse-bridge.ts)."""
+    gen = bridge.parent.parent / GENERATED_SCHEMAS
+    if not gen.is_file():
+        raise FileNotFoundError(f"{gen} not found")
+    theirs = generated_tools(gen)
+    mine = {t["name"]: list((t.get("inputSchema") or {}).get("required") or [])
+            for t in json.loads((state / "tools.json").read_text(encoding="utf-8")) if t["name"] not in NOT_IN_T3}
+    diffs = [f"only in the hub: {n}" for n in sorted(mine.keys() - theirs.keys())]
+    diffs += [f"only in the fork: {n}" for n in sorted(theirs.keys() - mine.keys())]
+    diffs += [f"{n} requires {mine[n]} in the hub, {theirs[n]} in the fork"
+              for n in sorted(mine.keys() & theirs.keys()) if sorted(mine[n]) != sorted(theirs[n])]
+    return "; ".join(diffs) or None
+
+
+def t3_checks(cfg: dict, agents: list[dict], state: Path | None = None) -> list[Check]:
+    """T3 Code executor checks. Never reads or prints the token file's contents."""
     from .adapters import t3
     need = any(a["vendor"] == "t3" for a in agents)
     bad = "FAIL" if need else "warn"
     t = t3.settings(cfg)
     out: list[Check] = []
+    mcp = t3.tools_mode(cfg) == "t3mcp"
+    if t.get("tools") not in t3.TOOLS_MODES:
+        out.append(Check(bad, "t3 tools", f"unknown mode {t.get('tools')!r} (expected one of {', '.join(t3.TOOLS_MODES)})",
+                         'set "t3.tools" in config.json to "t3mcp" or "project"'))
+    else:
+        out.append(Check("ok", "t3 tools", "t3mcp: xmuse tools come from T3's own MCP (the fork's F2a bridge and "
+                         "server)" if mcp else "project: xmuse tools through project-level MCP config (form 1b; T3 "
+                         "server with T3CODE_CONFIGURE_MCP=0)"))
     # node runtime for xmuse-bridge.ts
     raw_node = str(t.get("node") or "node")
     resolved = str(Path(raw_node)) if Path(raw_node).is_file() else shutil.which(raw_node)
@@ -448,8 +508,21 @@ def t3_checks(cfg: dict, agents: list[dict]) -> list[Check]:
     elif not Path(bridge).is_file():
         out.append(Check(bad, "t3 bridge", f"missing: {bridge}",
                          'fix "t3.bridge" in config.json to point at xmuse-bridge.ts'))
+    elif mcp and not t3.bridge_binds(bridge):
+        out.append(Check(bad, "t3 bridge", f"{bridge} cannot bind threads (no {t3.BIND_MODULE} next to it)",
+                         'point "t3.bridge" at the fork\'s apps/server/scripts/xmuse-bridge.ts (F2a), or set '
+                         '"t3.tools" to "project"'))
     else:
         out.append(Check("ok", "t3 bridge", str(bridge)))
+    if mcp and bridge and t3.bridge_binds(bridge) and state is not None:
+        try:
+            drift = schema_drift(state, Path(bridge))
+            out.append(Check(bad if drift else "ok", "t3 tool schemas",
+                             drift or "the fork's generated xmuse tool schemas match this room's tools.json",
+                             "regenerate in the fork: node scripts/xmuse/gen-tool-schemas.ts <state>/tools.json "
+                             "(then rebuild/restart T3)" if drift else ""))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            out.append(Check("warn", "t3 tool schemas", f"cannot compare with the fork's schemas: {e}"))
     # bearer token file (existence and non-empty check only — never read content)
     tok = t.get("token_file")
     if not tok:
@@ -483,7 +556,8 @@ def t3_checks(cfg: dict, agents: list[dict]) -> list[Check]:
         out.append(Check("ok", "t3 server", f"127.0.0.1:{port} reachable (HTTP {e.code})"))
     except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
         out.append(Check(bad, "t3 server", f"127.0.0.1:{port} unreachable ({e})",
-                         "start T3 server with T3CODE_CONFIGURE_MCP=0 on this port (or update t3.port)"))
+                         ("start the fork's T3 server on this port (or update t3.port)" if mcp else
+                          "start T3 server with T3CODE_CONFIGURE_MCP=0 on this port (or update t3.port)")))
     return out
 
 

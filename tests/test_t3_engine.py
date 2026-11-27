@@ -297,6 +297,8 @@ def test_t3_init_rejects_bad_model_and_same_dir_mcp_collision_but_allows_cwd(tmp
     ws.mkdir()
     subprocess.run(["git", "init", "-q", str(ws)], check=True)
     state = xinit.init(ws)
+    cfg_path = state / "config.json"
+    cfg_path.write_text(json.dumps({**json.loads(cfg_path.read_text()), "t3": {"tools": "project"}}))
     with pytest.raises(SystemExit):
         xinit.add_agent(state, "bad", "t3", model="no-slash")
     xinit.add_agent(state, "c1", "t3", model="claudeAgent/claude-haiku-5-5")
@@ -469,7 +471,10 @@ def test_a_restart_expires_the_approvals_of_the_run_it_stops(make, tmp_path):
 
 
 def test_an_antigravity_member_gets_the_agy_hint_and_a_warmup_on_a_new_thread(make, tmp_path):
-    h = t3_make(make, tmp_path)
+    tok = tmp_path / "t3-token"
+    tok.write_text("not-a-real-token\n")
+    h = make([("c1", "t3")], t3={"bridge": str(FAKE), "node": sys.executable, "token_file": str(tok),
+                                 "port": 1, "tools": "project"})
     h.add_raw("g1", "t3", {"model": "antigravity/gemini-3.8-flash"})  # another plugin slot: no init check needed here
     plan(h, {}, {}, {})
     for to, text in (("g1", "ping"), ("g1", "again"), ("c1", "ping")):
@@ -515,7 +520,10 @@ def test_write_config_for_t3_opencode_preserves_other_keys_and_sets_xmuse(tmp_pa
 def test_t3_opencode_member_gets_code_mode_hint_without_warmup(make, tmp_path):
     assert t3.split_model("opencode/opencode-go/muse-spark-1.3-contributor") == (
         "opencode", "opencode-go/muse-spark-1.3-contributor")
-    h = t3_make(make, tmp_path)
+    tok = tmp_path / "t3-token"
+    tok.write_text("not-a-real-token\n")
+    h = make([("c1", "t3")], t3={"bridge": str(FAKE), "node": sys.executable, "token_file": str(tok),
+                                 "port": 1, "tools": "project"})
     h.add_raw("o1", "t3", {"model": "opencode/opencode-go/muse-spark-1.3-contributor"})
     plan(h, {}, {})
     for text in ("ping", "again"):
@@ -539,6 +547,8 @@ def test_t3_opencode_and_native_opencode_slot_collision_is_symmetric(tmp_path, m
     sub1 = ws1 / "sub"
     sub1.mkdir()
     st1 = xinit.init(ws1)
+    (st1 / "config.json").write_text(json.dumps({**json.loads((st1 / "config.json").read_text()),
+                                                 "t3": {"tools": "project"}}))
     xinit.add_agent(st1, "oc1", "opencode")
     xinit.add_agent(st1, "oc2", "opencode")  # multiple native opencode in one dir stay allowed (T12)
     with pytest.raises(SystemExit) as e1:
@@ -552,6 +562,8 @@ def test_t3_opencode_and_native_opencode_slot_collision_is_symmetric(tmp_path, m
     ws2 = tmp_path / "ws2"
     ws2.mkdir()
     st2 = xinit.init(ws2)
+    (st2 / "config.json").write_text(json.dumps({**json.loads((st2 / "config.json").read_text()),
+                                                 "t3": {"tools": "project"}}))
     xinit.add_agent(st2, "t3o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
     with pytest.raises(SystemExit) as e2:
         xinit.add_agent(st2, "oc1", "opencode")

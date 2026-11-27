@@ -118,7 +118,7 @@ def test_t3_workspace_doctor_checks_clean_and_never_leaks_token(ws, tmp_path):
         cfg_path = state / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["t3"] = {"port": srv.server_port, "bridge": str(bridge), "token_file": str(tok),
-                     "runtime_mode": "full-access", "node": "node"}
+                     "runtime_mode": "full-access", "node": "node", "tools": "project"}
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         xinit.add_agent(state, "c1", "t3", model="claudeAgent/claude-haiku-5-5")
         xinit.add_agent(state, "g1", "t3", model="antigravity/gemini-3.8-flash")
@@ -144,7 +144,7 @@ def test_t3_workspace_doctor_reports_missing_config_broken_mcp_and_slot_collisio
     cfg_path = state / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     cfg["t3"] = {"port": 1, "bridge": str(tmp_path / "missing-bridge.ts"), "token_file": str(empty_tok),
-                 "runtime_mode": "bogus-mode", "node": str(tmp_path / "no-such-node")}
+                 "runtime_mode": "bogus-mode", "node": str(tmp_path / "no-such-node"), "tools": "project"}
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     xinit.add_agent(state, "c1", "t3", model="claudeAgent/claude-haiku-5-5")
     xinit.add_agent(state, "g1", "t3", model="antigravity/gemini-3.8-flash")
@@ -176,6 +176,9 @@ def test_t3_opencode_doctor_checks_config_and_slot_collision(ws):
     from xmuse import db
 
     state = xinit.init(ws)
+    cfg_path = state / "config.json"
+    cfg_path.write_text(json.dumps({**json.loads(cfg_path.read_text(encoding="utf-8")), "t3": {"tools": "project"}}),
+                        encoding="utf-8")
     xinit.add_agent(state, "o1", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
     c = by_name(doctor.workspace(state))
     assert c["agent o1"].level == "ok" and "opencode.json current" in c["agent o1"].detail

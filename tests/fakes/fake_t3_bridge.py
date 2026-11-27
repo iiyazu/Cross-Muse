@@ -21,11 +21,14 @@ from pathlib import Path
 home = Path(os.environ["HOME"]) / "fake-t3"
 home.mkdir(parents=True, exist_ok=True)
 req = json.loads(sys.stdin.read())
-if req.get("action") in ("stop", "approve"):
+if req.get("action") in ("stop", "approve", "unbind"):
     with (home / "calls.jsonl").open("a") as f:
         f.write(json.dumps(req) + "\n")
     if req["action"] == "stop":
         print(json.dumps({"ok": True, "threadId": req["threadId"], "stopped": True}), flush=True)
+        sys.exit(0)
+    if req["action"] == "unbind":
+        print(json.dumps({"ok": True, "threadId": req["threadId"], "unbound": True}), flush=True)
         sys.exit(0)
     override = home / "approve-result.json"
     if override.exists():
