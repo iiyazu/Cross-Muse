@@ -248,7 +248,7 @@ class Engine:
             if not fresh:
                 conn.execute("insert or replace into seen values(?,?)", (session["id"], pack.seq))
         spec = TurnSpec(tid, agent, None if fresh else session["vendor_session"], pack.text, cwd,
-                        self.state / "runs" / f"turn-{tid}.jsonl")
+                        self.state / "runs" / f"turn-{tid}.jsonl", tname)
         self.adapters[tid] = adapter
         try:
             info = adapter.start(spec)

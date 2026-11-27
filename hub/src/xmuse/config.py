@@ -81,9 +81,16 @@ def family(vendor: str, model: str | None) -> str:
     return next((f for key, f in MODEL_FAMILIES if key in m), FAMILIES[vendor])
 
 
-def mcp_slot(vendor: str, model: str | None = None) -> tuple[str, str] | None:
+def t3_mcp(cfg: dict | None) -> bool:
+    """True when t3 members get their xmuse tools from T3's own MCP (config "t3"."tools", default "t3mcp"): they write
+    no project-level MCP config. Without a config (None) the question is not asked: the 1b answer, False."""
+    return cfg is not None and ((cfg.get("t3") or {}).get("tools") or "t3mcp") == "t3mcp"
+
+
+def mcp_slot(vendor: str, model: str | None = None, cfg: dict | None = None) -> tuple[str, str] | None:
     """Which single-identity project MCP config file a member writes in its workdir: (slot_name, file_label) or None.
-    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/opencode/t3."""
+    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/opencode/t3.
+    With cfg given, a t3 member in "t3mcp" mode has no slot (T3's MCP serves its tools, nothing is written)."""
     if vendor == "claude":
         return ("claude", ".mcp.json")
     if vendor == "agy":
@@ -91,6 +98,8 @@ def mcp_slot(vendor: str, model: str | None = None) -> tuple[str, str] | None:
     if vendor == "opencode":
         return ("opencode", "opencode.json")
     if vendor == "t3":
+        if t3_mcp(cfg):
+            return None
         inst = (model or "").partition("/")[0]
         if inst.startswith("claude"):
             return ("claude", ".mcp.json")

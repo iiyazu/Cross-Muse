@@ -10,7 +10,7 @@ the task; consequential actions still go through the agent's own permission prom
 import json
 from types import SimpleNamespace
 
-from . import align, db, dispatch, share
+from . import align, config, db, dispatch, share
 from .config import HUB, HUMAN, REPO, alignment_on, info_on
 
 RELAY = ("[xmuse] Messages relayed by xmuse, the collaboration layer the user set up for this workspace. "
@@ -121,6 +121,24 @@ AGY_TOOLS = ("The messages for you are below in full and already count as read: 
              "\"#room\"; reply_to: the id of the message you answer), then xmuse_done {summary, next} (next: \"none\" "
              "when nobody has to act).")
 VENDOR_TOOLS = {"opencode": OPENCODE_TOOLS, "agy": AGY_TOOLS}
+# t3 members with "t3"."tools" "t3mcp" (F2a): the nine xmuse tools come from T3's own MCP server "t3-code", under the
+# names each vendor gives an MCP tool of that server. Claude puts them behind its ToolSearch (deferred tools).
+T3MCP_TOOLS = {
+    "claude": ("Your xmuse tools are MCP tools named mcp__t3-code__xmuse_send, mcp__t3-code__xmuse_done, "
+               "mcp__t3-code__xmuse_inbox, ... They are deferred: load the ones you need with ToolSearch first, query "
+               "\"select:mcp__t3-code__xmuse_send,mcp__t3-code__xmuse_done\", then call them. xmuse_send {to, body, "
+               "reply_to?, mentions?} (to: a peer id, \"human\" or a group like \"#room\"), then xmuse_done "
+               "{summary, next} (next: \"none\" when nobody has to act)."),
+    "antigravity": ("The messages for you are below in full and already count as read: do not fetch them again with "
+                    "xmuse_inbox, xmuse_thread or xmuse_whoami, and do not xmuse_ack them. Your xmuse tools are MCP "
+                    "tools you can call directly, named mcp_t3-code_xmuse_send, mcp_t3-code_xmuse_done, ...: "
+                    "xmuse_send {to, body, reply_to?, mentions?} (to: a peer id, \"human\" or a group like \"#room\"), "
+                    "then xmuse_done {summary, next} (next: \"none\" when nobody has to act). Do not look for another "
+                    "way to reach xmuse."),
+    "opencode": ("Your xmuse tools come from the T3 MCP server `t3-code` and are code-mode tools, not shell commands: "
+                 "call them from your code tool, e.g. `await tools[\"t3-code\"].xmuse_send({...})` "
+                 "(search({query: \"xmuse\"}) lists them)."),
+}
 EVERY_WAKE = {"agy"}  # vendors whose hint goes into every wake, not only a new session's first
 # A t3 member on an Antigravity instance is agy underneath (call_mcp_tool, server xmuse_xmuse), with one more catch:
 # every ACP process T3 starts (each new thread, and again after a T3 restart or a force stop) gets the plugin's MCP
@@ -134,10 +152,15 @@ T3_AGY_FALLBACK = ("If call_mcp_tool cannot reach xmuse_xmuse yet (its tools con
                    "tool --agent {id} done`.")
 
 
-def tools_hint(agent: dict, fresh: bool) -> str | None:
+def tools_hint(agent: dict, fresh: bool, cfg: dict | None = None) -> str | None:
     vendor = agent.get("vendor", "")
     if vendor == "t3":
         inst = (agent.get("model") or "").partition("/")[0]
+        if config.t3_mcp(cfg):
+            kind = next((k for k in T3MCP_TOOLS if inst.startswith(k)), None)
+            if kind is None:
+                return None
+            return T3MCP_TOOLS[kind] if fresh or kind == "antigravity" else None  # agy: every wake, as natively
         if inst.startswith("antigravity"):
             return AGY_TOOLS + " " + T3_AGY_FALLBACK.format(bin=REPO / "bin" / "xmuse", id=agent["id"])
         if inst.startswith("opencode"):
@@ -146,7 +169,7 @@ def tools_hint(agent: dict, fresh: bool) -> str | None:
 
 
 def relay(x) -> str:
-    hint = tools_hint(x.agent, x.fresh)
+    hint = tools_hint(x.agent, x.fresh, x.cfg)
     return RELAY + " " + hint if hint else RELAY
 
 

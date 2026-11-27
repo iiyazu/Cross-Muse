@@ -1,9 +1,13 @@
 """T3 Code as the executor (form 1b): one wake of a member becomes one T3 run.
 
-The hub keeps scheduling. T3 runs the vendor (Claude Code, Antigravity, Codex, ...) through its own adapters, with
-its T3 MCP and orchestration instructions turned off (`T3CODE_CONFIGURE_MCP=0` on the T3 server), and the member
-reaches xmuse through project-level MCP config that write_config leaves in its directory. A small bridge script
-inside a T3 checkout (`xmuse-bridge.ts`) speaks the WS RPC T3's own clients use; this adapter runs it once per turn.
+The hub keeps scheduling. T3 runs the vendor (Claude Code, Antigravity, Codex, ...) through its own adapters. A small
+bridge script inside the fork's checkout (`apps/server/scripts/xmuse-bridge.ts`) speaks the WS RPC T3's own clients
+use; this adapter runs it once per turn. Two ways for the member to reach xmuse (config.json "t3"."tools"):
+- "t3mcp" (default, F2a): T3's own MCP serves the nine xmuse tools. The bridge binds the T3 thread to the member
+  (`bind` in every turn request, before anything is sent), the fork's server forwards the tools to this hub with the
+  member's token, and nothing is written into the member's directory. Needs the fork's F2a bridge.
+- "project" (form 1b): T3's MCP is off (`T3CODE_CONFIGURE_MCP=0` on the server) and the member reaches xmuse through
+  project-level MCP config that write_config leaves in its directory, with a warm-up message for Antigravity.
 
 - Member model: "<T3 provider instance>/<model>", e.g. "claudeAgent/claude-haiku-5-5", "antigravity/gemini-3.8-flash".
 - Session: the T3 thread id. Room binding gives each (member, xmuse thread) its own, as for every other vendor.
@@ -19,7 +23,8 @@ inside a T3 checkout (`xmuse-bridge.ts`) speaks the WS RPC T3's own clients use;
 
 Configuration (config.json "t3"): port, token_file (a T3 bearer token with orchestration:read/operate scopes,
 from `t3 auth session issue`), bridge (path to xmuse-bridge.ts in the T3 checkout), node (a Node new enough
-for that checkout), runtime_mode (T3 runtime mode for new threads, default "full-access"), timeout (s).
+for that checkout), runtime_mode (T3 runtime mode for new threads, default "full-access"), timeout (s),
+tools ("t3mcp" | "project", default "t3mcp").
 """
 import json
 import logging
@@ -46,6 +51,10 @@ TERMINAL_FRESH = ("Failed to load orchestration V2 thread", "Thread not found")
 WARMUP = ("[xmuse] Warm-up: this message only gives your tools time to connect; your task arrives in the next "
           "message. Reply with the single word READY. Do not run commands or call tools.")
 RUNTIME_MODES = ("full-access", "approval-required", "auto-accept-edits", "auto")
+TOOLS_MODES = ("t3mcp", "project")
+# The bridge that can bind a thread (F2a) has its turn logic in a sibling module; the 1b bridge is one file. Checking
+# the sibling's presence tells the two apart without reading the bridge (a comment in it may mention bindThread).
+BIND_MODULE = "xmuse-bridge-start.ts"
 APPROVAL_DECISIONS = {"once": "accept", "always": "acceptAlways", "reject": "decline"}
 
 
@@ -79,7 +88,20 @@ def settings(cfg: dict) -> dict:
     t.setdefault("runtime_mode", "full-access")
     t.setdefault("timeout", cfg.get("turn_timeout", 1800))
     t.setdefault("node", "node")
+    t.setdefault("tools", "t3mcp")
     return t
+
+
+def tools_mode(cfg: dict | None) -> str:
+    """"t3mcp" or "project". An unknown value counts as "project": the safe one, which writes the member's own MCP
+    config; precheck and doctor report the bad value."""
+    mode = settings(cfg or {}).get("tools")
+    return mode if mode in TOOLS_MODES else "project"
+
+
+def bridge_binds(bridge) -> bool:
+    """Whether the bridge script is the F2a one (binds a thread to its member): its sibling module is there."""
+    return bool(bridge) and (Path(bridge).parent / BIND_MODULE).is_file()
 
 
 def split_model(model: str) -> tuple[str, str]:
@@ -241,12 +263,42 @@ class T3Headless:
             raise ValueError("t3.token_file is not configured in config.json")
         uid = room_uid(self.state)
         instance, slug = split_model(spec.agent["model"])
-        return {"port": t["port"], "tokenFile": str(t["token_file"]), "workspace": str(spec.cwd),
+        mcp = tools_mode(self.cfg) == "t3mcp"
+        req = {"port": t["port"], "tokenFile": str(t["token_file"]), "workspace": str(spec.cwd),
                 "threadId": spec.session, "threadIdForNew": f"xmuse-{uid}-{spec.agent['id']}-t{spec.turn_id}",
                 "instanceId": instance, "model": slug, "runtimeMode": t["runtime_mode"],
                 "title": f"xmuse {spec.agent['id']}", "commandId": f"xmuse:{uid}:turn:{spec.turn_id}",
                 "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"]),
-                "warmup": WARMUP if spec.session is None and instance.startswith("antigravity") else None}
+                "warmup": (WARMUP if spec.session is None and instance.startswith("antigravity") and not mcp
+                           else None)}
+        if mcp:  # the bridge binds the thread before it opens one or sends anything, every turn (a lost binding heals)
+            req["bind"] = {"state": str(self.state), "agentId": spec.agent["id"], "roomUid": uid,
+                           "xmuseThreadId": spec.thread or ""}
+        return req
+
+    def unbind_member(self, agent_id: str) -> list[str]:
+        """The member leaves the room: each of its T3 threads is plain T3 again (no xmuse tools). "t3mcp" only.
+        Returns the threads that could not be unbound (they stay bound; the member's token no longer works)."""
+        if tools_mode(self.cfg) != "t3mcp":
+            return []
+        t = settings(self.cfg)
+        if not t.get("bridge") or not t.get("token_file"):
+            return []
+        conn = db.connect(self.state / "hub.db")
+        try:
+            threads = [r[0] for r in conn.execute(
+                "select distinct vendor_session from sessions where agent_id=? and vendor_session is not null",
+                (agent_id,))]
+        finally:
+            conn.close()
+        failed = []
+        for tid in threads:
+            res = self.bridge({"action": "unbind", "port": t["port"], "tokenFile": str(t["token_file"]),
+                               "threadId": tid}, 30)
+            if not res.get("ok"):
+                log.warning("t3 unbind of %s (member %s) failed: %s", tid, agent_id, res.get("error"))
+                failed.append(tid)
+        return failed
 
     def start(self, spec: TurnSpec) -> dict:
         # Track the deterministic thread id even on a member's first turn so interrupt() can forceStopThread in T3.
@@ -354,6 +406,11 @@ class T3Driver:
         for key in ("bridge", "token_file"):
             if not t.get(key) or not Path(t[key]).exists():
                 return f"t3.{key} is not set or does not exist ({t.get(key)!r})"
+        if t.get("tools") not in TOOLS_MODES:
+            return f"t3.tools must be one of {', '.join(TOOLS_MODES)} (got {t.get('tools')!r})"
+        if tools_mode(self.cfg) == "t3mcp" and not bridge_binds(t["bridge"]):
+            return (f"t3.tools is t3mcp but {t['bridge']} cannot bind threads (no {BIND_MODULE} next to it): point "
+                    f"t3.bridge at the fork's apps/server/scripts/xmuse-bridge.ts (F2a), or set t3.tools to project")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{t['port']}/", timeout=5):
                 pass
@@ -397,12 +454,15 @@ class T3Driver:
         return False
 
     @staticmethod
-    def write_config(ws: Path, agent: dict, state: Path) -> list[Path]:
+    def write_config(ws: Path, agent: dict, state: Path, cfg: dict | None = None) -> list[Path]:
         """MCP only: T3 answers permission requests itself, and xmuse's vendor hooks would fire inside T3's
         sessions and read as a person at the keyboard. Claude reads the project .mcp.json (the Agent SDK loads
         every settings source when T3 sets none); Antigravity reads project plugins even under T3's private
         GEMINI_HOME; OpenCode reads project opencode.json on the first prompt (code-mode tools); Codex keeps
-        the user's CODEX_HOME, so its config is left to the user."""
+        the user's CODEX_HOME, so its config is left to the user. With cfg given and "t3.tools" "t3mcp" nothing is
+        written: T3's own MCP serves the xmuse tools, and a project-level copy would list each of them twice."""
+        if cfg is not None and tools_mode(cfg) == "t3mcp":
+            return []
         ws = Path(db.settings(agent).get("cwd") or ws)
         instance = (agent.get("model") or "").partition("/")[0]
         server = {"command": "node", "args": [str(SHIM)],

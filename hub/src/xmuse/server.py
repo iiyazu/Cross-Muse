@@ -781,8 +781,23 @@ class Hub:
                          ("removed:" + a["token_digest"], a["id"]))
             conn.execute("delete from operators where member_id=?", (a["id"],))
         self.engine.call(self.engine.stop, a["id"], None)
+        unbound = self._unbind_t3(a)
         rooms.notice(conn, f"{a['id']} was removed from the room")
+        if unbound:
+            rooms.notice(conn, f"{a['id']}: T3 threads left bound to the member (unbind failed): "
+                               f"{', '.join(unbound)}")
         return {"ok": True}
+
+    def _unbind_t3(self, a: dict) -> list[str]:
+        """A removed t3 member in "t3mcp" mode: its T3 threads stop being xmuse seats. Returns the ones that stayed."""
+        drv = self.engine.drivers.get("t3")
+        if a["vendor"] != "t3" or drv is None:
+            return []
+        try:
+            return drv.headless.unbind_member(a["id"])
+        except Exception as e:  # noqa: BLE001 - removing a member must not fail on T3 being down
+            log.warning("t3 unbind for %s failed: %s", a["id"], e)
+            return ["?"]
 
     def admin_remove(self, b: dict) -> dict:
         """CLI `xmuse agent remove <id>`: the room's remove act, for a member the sidebar cannot take out."""

@@ -61,6 +61,7 @@ class TurnSpec:
     prompt: str
     cwd: Path
     run_log: Path          # where the adapter keeps the raw vendor stream for this turn
+    thread: str | None = None  # the xmuse thread this turn serves (room binding), for adapters that bind to it
 
 
 @dataclass

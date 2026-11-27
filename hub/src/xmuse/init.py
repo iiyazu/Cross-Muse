@@ -235,7 +235,7 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
             t3.split_model(m_check)
         except ValueError as e:
             raise SystemExit(str(e))
-    slot_info = config.mcp_slot(vendor, m_check)
+    slot_info = config.mcp_slot(vendor, m_check, cfg)
     if slot_info is not None:  # project-level MCP config carries one identity per directory (claude, agy, opencode, t3)
         slot, cfg_name = slot_info
 
@@ -248,7 +248,7 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
 
         here = _slot_dir(vendor, {"settings": json.dumps(settings)})
         for o in db.rows(conn.execute("select * from agents where removed=0 and id!=?", (agent_id,))):
-            o_info = config.mcp_slot(o["vendor"], o.get("model"))
+            o_info = config.mcp_slot(o["vendor"], o.get("model"), cfg)
             if o_info is None or o_info[0] != slot:
                 continue
             if slot == "antigravity" and vendor == "agy" and o["vendor"] == "agy":
@@ -284,7 +284,10 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
                          (agent_id, vendor, m, config.family(vendor, m), role, json.dumps(s), digest(tok), db.now(),
                           description or ""))
     agent = db.row(conn.execute("select * from agents where id=?", (agent_id,)))
-    WRITERS[vendor](ws, agent, state)
+    if vendor == "t3":
+        WRITERS[vendor](ws, agent, state, cfg)  # t3mcp: writes nothing
+    else:
+        WRITERS[vendor](ws, agent, state)
     if vendor == "claude":
         mine = claude.config_dir(ws, agent).resolve()
         if old and (was := claude.config_dir(ws, old).resolve()) != mine:  # moved: drop the configs left behind
