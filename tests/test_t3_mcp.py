@@ -168,7 +168,8 @@ def test_wakepack_names_the_tools_as_each_vendor_sees_them_through_t3(make, tmp_
         h = wakepack.tools_hint(agy, fresh, cfg_mcp)
         assert "mcp_t3-code_xmuse_send" in h and "call_mcp_tool" not in h and "tool --agent" not in h
     h = wakepack.tools_hint(oc, True, cfg_mcp)
-    assert "t3-code" in h and "xmuse_send" in h and wakepack.tools_hint(oc, False, cfg_mcp) is None
+    assert "t3-code-<threadId>" in h and "xmuse_send" in h and 'search({query: "xmuse"})' in h
+    assert wakepack.tools_hint(oc, False, cfg_mcp) is None
     # "project" mode (and a caller without a config) keeps the 1b hints
     for c in (cfg_proj, None):
         assert wakepack.tools_hint(claude, True, c) is None

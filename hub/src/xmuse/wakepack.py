@@ -135,9 +135,10 @@ T3MCP_TOOLS = {
                     "xmuse_send {to, body, reply_to?, mentions?} (to: a peer id, \"human\" or a group like \"#room\"), "
                     "then xmuse_done {summary, next} (next: \"none\" when nobody has to act). Do not look for another "
                     "way to reach xmuse."),
-    "opencode": ("Your xmuse tools come from the T3 MCP server `t3-code` and are code-mode tools, not shell commands: "
-                 "call them from your code tool, e.g. `await tools[\"t3-code\"].xmuse_send({...})` "
-                 "(search({query: \"xmuse\"}) lists them)."),
+    "opencode": ("Your xmuse tools come from T3's per-thread MCP server `t3-code-<threadId>` and are code-mode tools, "
+                 "not shell commands: run `search({query: \"xmuse\"})` in your code tool to see the exact "
+                 "`tools[\"t3-code-...\"]` key for this thread, then call `await tools[\"t3-code-...\"].xmuse_send({...})` "
+                 "and `xmuse_done({...})`."),
 }
 EVERY_WAKE = {"agy"}  # vendors whose hint goes into every wake, not only a new session's first
 # A t3 member on an Antigravity instance is agy underneath (call_mcp_tool, server xmuse_xmuse), with one more catch:
