@@ -111,8 +111,8 @@ create table if not exists approvals(
   created_at real not null, decided_at real);
 create table if not exists room(             -- the room this workspace is (D2, contract XMUSE2-VIEW-API v0): one row
   id text primary key, name text not null, dir text not null, host text, created_at real not null);
-create table if not exists operators(        -- sidebar operator tokens: the user acting from a member's sidebar
-  token_digest text primary key, member_id text not null, created_at real not null);
+create table if not exists operators(        -- sidebar / external client operator tokens
+  token_digest text primary key, member_id text, client text, created_at real not null);
 create table if not exists invites(          -- one-time invitation codes (/v1/act invite -> /v1/join)
   code text primary key, vendor text not null, role text not null default '', description text not null default '',
   name text, created_by text, created_at real not null, expires_at real not null, used_at real, used_by text);
@@ -188,7 +188,9 @@ COLUMNS = [("turns", "view_entries", "integer"),  # entries in the agent's view 
            # E13: a failed audit is retried once
            ("audits", "tries", "integer not null default 1"),
            # entry_events.msg: the message whose send caused this op (otel span events stay stable across replays)
-           ("entry_events", "msg", "integer")]
+           ("entry_events", "msg", "integer"),
+           # standalone operator tokens (POST /v1/operator): client label (e.g. "t3")
+           ("operators", "client", "text")]
 
 
 def init(path) -> sqlite3.Connection:
@@ -197,6 +199,16 @@ def init(path) -> sqlite3.Connection:
     for table, col, decl in COLUMNS:
         if col not in {r[1] for r in conn.execute(f"pragma table_info({table})")}:
             conn.execute(f"alter table {table} add column {col} {decl}")
+    # standalone operator tokens have member_id=NULL; older databases defined member_id NOT NULL.
+    op_cols = conn.execute("pragma table_info(operators)").fetchall()
+    if any(r[1] == "member_id" and r[3] for r in op_cols):
+        with tx(conn):
+            conn.execute("create table operators_new("
+                         "token_digest text primary key, member_id text, client text, created_at real not null)")
+            conn.execute("insert into operators_new(token_digest, member_id, client, created_at)"
+                         " select token_digest, member_id, client, created_at from operators")
+            conn.execute("drop table operators")
+            conn.execute("alter table operators_new rename to operators")
     # room binding: at most one current session per (agent, thread). Room-less (null) rows stay
     # exempt (nulls are distinct): pre-binding hubs keep working untouched.
     if {"agent_id", "thread_id", "state"} <= {r[1] for r in conn.execute("pragma table_info(sessions)")}:

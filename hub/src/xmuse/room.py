@@ -43,8 +43,9 @@ class ApiError(Exception):
 
 @dataclass
 class Principal:
-    kind: str             # member | operator | admin
-    member: str | None    # the member it belongs to (None: admin)
+    kind: str                  # member | operator | admin
+    member: str | None         # the member it belongs to (None: admin or standalone operator)
+    client: str | None = None  # standalone operator client name, e.g. "t3" (None: member-bound or admin/member)
 
     @property
     def reader(self) -> str:
@@ -64,9 +65,14 @@ def principal(conn, key: bytes, admin_digest: str, header: str | None) -> Princi
     if c["kind"] == "member":
         r = conn.execute("select id from agents where token_digest=? and removed=0", (d,)).fetchone()
         return Principal("member", r[0]) if r and r[0] == c["sub"] else None
-    r = conn.execute("select o.member_id from operators o join agents a on a.id=o.member_id"
-                     " where o.token_digest=? and a.removed=0", (d,)).fetchone()
-    return Principal("operator", r[0]) if r and r[0] == c["sub"] else None
+    r = conn.execute("select o.member_id, o.client, a.removed from operators o"
+                     " left join agents a on a.id=o.member_id"
+                     " where o.token_digest=?", (d,)).fetchone()
+    if not r:
+        return None
+    if r[0] is None:
+        return Principal("operator", None, r[1]) if c["sub"] == HUMAN else None
+    return Principal("operator", r[0], r[1]) if r[2] == 0 and r[0] == c["sub"] else None
 
 
 # ---- room row and version ---------------------------------------------------------------------------------
@@ -217,8 +223,8 @@ def members(conn, cfg: dict) -> list[dict]:
 # ---- timeline -----------------------------------------------------------------------------------------------
 
 def _via(v: str | None, roster: set) -> str | None:
-    """Contract values: null, "cli", "<provider> sidebar", "coordinator" (a desktop coordinator relayed it)."""
-    if v is None or v == VIA_CLI or v.endswith(" sidebar"):
+    """Contract values: null, "cli", "<provider> sidebar", "<client> web", "coordinator" (a desktop coordinator relayed it)."""
+    if v is None or v == VIA_CLI or v.endswith(" sidebar") or v.endswith(" web"):
         return v
     return "coordinator" if v in roster else v
 
@@ -360,11 +366,17 @@ def view(conn, cfg: dict, ws: Path, p: Principal, version: int) -> dict:
 
 # ---- tokens, invitations ------------------------------------------------------------------------------------
 
-def operator_token(conn, key: bytes, member: str) -> str:
-    tok = auth.mint(key, member, "operator")
+def operator_token(conn, key: bytes, member: str | None, client: str | None = None) -> str:
+    sub = member if member is not None else HUMAN
+    tok = auth.mint(key, sub, "operator")
     with db.tx(conn):
-        conn.execute("insert into operators values(?,?,?)", (digest(tok), member, db.now()))
+        conn.execute("insert into operators(token_digest, member_id, client, created_at) values(?,?,?,?)",
+                     (digest(tok), member, client, db.now()))
     return tok
+
+
+def valid_client(s) -> bool:
+    return isinstance(s, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", s))
 
 
 def new_code(conn) -> str:

@@ -67,6 +67,8 @@ class Hub:
         with db.tx(self.db()) as c:  # databases from before T8 stored the shell's family; peers see the model's
             for aid, vendor, model in c.execute("select id, vendor, model from agents").fetchall():
                 c.execute("update agents set family=? where id=?", (config.family(vendor, model), aid))
+            # standalone operator tokens (POST /v1/operator) live in client memory only; revoke them on hub restart.
+            c.execute("delete from operators where member_id is null")
         self.mo = self.cfg["_mo"] = memoryos.Client(self.cfg["memoryos_url"], self.cfg["memoryos_skip"])  # align.view reads it from cfg
         otel_remote.install(self)  # optional: MemoryOS calls in the traces when export is on (otel_remote.py)
         self.curator = memoryos.Curator(self.mo, self.db, self.cfg)
@@ -624,6 +626,13 @@ class Hub:
                 session: str | None, key: str | None = None) -> tuple[int, dict | None]:
         if not isinstance(body, dict):
             raise rooms.ApiError(400, "bad_request", "the body must be a JSON object")
+        if path == "/v1/operator":
+            p = rooms.principal(self.db(), self.key, self.admin, auth)
+            if p is not None and p.kind == "member":
+                raise rooms.ApiError(403, "member_forbidden", f"{path} is for sidebars, not for members")
+            if not registry.check_key(key):
+                raise rooms.ApiError(401, "bad_sidebar_key", "missing or wrong x-xmuse-sidebar key")
+            return 200, self.issue_operator(body)
         if path in ("/v1/rooms", "/v1/join"):  # local sidebars: the sidebar key; an agent's member token never works
             p = rooms.principal(self.db(), self.key, self.admin, auth)
             if p is not None and p.kind == "member":
@@ -696,8 +705,17 @@ class Hub:
     def _via(self, p: rooms.Principal) -> str:
         if p.kind == "admin":
             return config.VIA_CLI
+        if p.member is None:
+            return f"{p.client} web" if p.client else "web"
         vendor = self.db().execute("select vendor from agents where id=?", (p.member,)).fetchone()[0]
         return f"{vendor} sidebar"
+
+    def issue_operator(self, b: dict) -> dict:
+        """POST /v1/operator (sidebar key): mint a standalone operator token (reader='human', no session takeover)."""
+        client = b.get("client")
+        if not rooms.valid_client(client):
+            raise rooms.ApiError(400, "bad_request", "operator needs client (non-empty identifier, e.g. 't3')")
+        return {"operator_token": rooms.operator_token(self.db(), self.key, None, client=client)}
 
     def _member(self, mid) -> dict:
         a = db.row(self.db().execute("select * from agents where id=? and removed=0", (mid,)))

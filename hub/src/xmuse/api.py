@@ -28,8 +28,8 @@ log = logging.getLogger("xmuse.api")
 THREADS = 256  # long polls (/v1/view, /v1/relay/poll) hold a thread each while they wait
 RELAY = {"bind": "relay_bind", "unbind": "relay_unbind", "poll": "relay_poll", "delivered": "relay_delivered"}
 SIDEBAR = [("GET", "/v1/view"), ("GET", "/v1/timeline"), ("POST", "/v1/act"), ("POST", "/v1/rooms"),
-           ("GET", "/v1/rooms"), ("POST", "/v1/join"), ("POST", "/v1/rebind"), ("POST", "/v1/leave"),
-           ("GET", "/v1/agents"), ("POST", "/v1/agents/scan"), ("POST", "/v1/agents/trial"),
+           ("GET", "/v1/rooms"), ("POST", "/v1/join"), ("POST", "/v1/operator"), ("POST", "/v1/rebind"),
+           ("POST", "/v1/leave"), ("GET", "/v1/agents"), ("POST", "/v1/agents/scan"), ("POST", "/v1/agents/trial"),
            ("POST", "/v1/agents/model"), ("GET", "/v1/compact_instructions")]
 
 
