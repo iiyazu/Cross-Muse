@@ -675,7 +675,7 @@ class Hub:
                 v = self.wait_change(v, wait)
             if since == v:
                 return 204, None
-            return 200, rooms.view(conn, self.cfg, self.ws, p, v)
+            return 200, rooms.view(conn, self.cfg, self.ws, p, v, state=self.state)
         if path == "/v1/timeline":
             before = query.get("before")
             return 200, rooms.timeline(conn, p.reader, int(before) if before else None, int(query.get("limit") or 50),

@@ -346,7 +346,18 @@ def run_view(conn) -> dict | None:
                        for e in reversed(ev)]}
 
 
-def view(conn, cfg: dict, ws: Path, p: Principal, version: int) -> dict:
+def read_t3_room_uid(state: Path | None) -> str | None:
+    """Read-only lookup of `<state>/t3_room_uid`; returns None without creating the file if absent."""
+    if state is None:
+        return None
+    try:
+        val = (Path(state) / "t3_room_uid").read_text(encoding="utf-8").strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def view(conn, cfg: dict, ws: Path, p: Principal, version: int, state: Path | None = None) -> dict:
     room = room_row(conn, ws)
     restrict = p.kind == "member"  # a member token sees its own threads, not everyone's (T2)
     tl = timeline(conn, p.reader, restrict=restrict)
@@ -356,6 +367,7 @@ def view(conn, cfg: dict, ws: Path, p: Principal, version: int) -> dict:
         pending = [x for x in pending if x["kind"] != "share"]
     return {"version": version,
             "room": {"id": room["id"], "name": room["name"], "dir": room["dir"], "host": room["host"],
+                     "t3_room_uid": read_t3_room_uid(state),
                      "info_layer": "on" if config.info_on(cfg) else "off", "created_at": room["created_at"]},
             "me": {"kind": p.kind, "id": p.reader},
             "members": members(conn, cfg), "threads": threads(conn, p.reader, restrict), "timeline": tl["items"],

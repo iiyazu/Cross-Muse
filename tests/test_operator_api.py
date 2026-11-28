@@ -183,3 +183,26 @@ def test_old_hub_db_operators_table_upgrades_in_place(tmp_path):
         assert p_new.reader == "human"
     finally:
         upgraded.close()
+
+
+def test_view_t3_room_uid_is_strictly_read_only(make):
+    h = make()
+    open_room(h, vendor="claude", member_id="lead", session="S-lead")
+    st, issued = call(h, "POST", "/v1/operator", {"client": "t3"}, key=h.key())
+    assert st == 200
+    t3_ot = issued["operator_token"]
+
+    uid_file = h.state / "t3_room_uid"
+    assert not uid_file.exists()
+
+    # File absent: view returns None and must NOT create the file.
+    st, v1 = view(h, t3_ot)
+    assert st == 200
+    assert v1["room"]["t3_room_uid"] is None
+    assert not uid_file.exists()
+
+    # File present: view returns the trimmed value.
+    uid_file.write_text("0294ce65\n", encoding="utf-8")
+    st, v2 = view(h, t3_ot)
+    assert st == 200
+    assert v2["room"]["t3_room_uid"] == "0294ce65"
