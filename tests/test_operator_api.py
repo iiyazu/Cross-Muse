@@ -208,6 +208,12 @@ def test_view_t3_room_uid_is_strictly_read_only(make):
     assert st == 200
     assert v2["room"]["t3_room_uid"] == "0294ce65"
 
+    # Invalid UTF-8 bytes: read_t3_room_uid degrades to None without failing /v1/view.
+    uid_file.write_bytes(b"\xff\xfe\x80\x81")
+    st, v3 = view(h, t3_ot)
+    assert st == 200
+    assert v3["room"]["t3_room_uid"] is None
+
 
 def test_fingerprint_on_empty_room_table(tmp_path):
     conn = db.init(tmp_path / "empty-hub.db")

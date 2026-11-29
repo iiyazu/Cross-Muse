@@ -353,7 +353,7 @@ def read_t3_room_uid(state: Path | None) -> str | None:
     try:
         val = (Path(state) / "t3_room_uid").read_text(encoding="utf-8").strip()
         return val or None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
