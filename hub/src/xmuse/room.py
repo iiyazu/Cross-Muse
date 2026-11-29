@@ -96,7 +96,7 @@ def room_id(ws: Path) -> str:
 
 def fingerprint(conn) -> tuple:
     """Everything a sidebar shows, cheaply: changes in any of these change the view."""
-    one = lambda sql: tuple(conn.execute(sql).fetchone())  # noqa: E731
+    one = lambda sql: tuple(r) if (r := conn.execute(sql).fetchone()) is not None else ()  # noqa: E731
     return (one("select max(id) from messages"),
             one("select count(*), max(updated_at), total(read_at), total(acked_at) from deliveries"),
             # bound or not (it makes a member online), never which session: sessions that take a member over from each

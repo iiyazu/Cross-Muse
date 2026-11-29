@@ -1,4 +1,5 @@
 """Standalone operator tokens (POST /v1/operator) for external room viewers such as T3 Web."""
+import logging
 import sqlite3
 
 from test_room import act, call, kind, open_room, view
@@ -206,3 +207,55 @@ def test_view_t3_room_uid_is_strictly_read_only(make):
     st, v2 = view(h, t3_ot)
     assert st == 200
     assert v2["room"]["t3_room_uid"] == "0294ce65"
+
+
+def test_fingerprint_on_empty_room_table(tmp_path):
+    conn = db.init(tmp_path / "empty-hub.db")
+    try:
+        assert conn.execute("select * from room").fetchall() == []
+        fp = rooms.fingerprint(conn)
+        assert isinstance(fp, tuple)
+        assert () in fp
+    finally:
+        conn.close()
+
+
+def test_operator_view_succeeds_on_never_joined_empty_room_table(make):
+    h = make()
+    assert h.q("select * from room") == []
+
+    # fingerprint() on the live hub DB with an empty room table does not raise
+    fp = rooms.fingerprint(h.hub.db())
+    assert isinstance(fp, tuple)
+
+    st, issued = call(h, "POST", "/v1/operator", {"client": "t3"}, key=h.key())
+    assert st == 200
+    t3_ot = issued["operator_token"]
+
+    st, v = view(h, t3_ot)
+    assert st == 200
+    assert v["room"]["id"] == rooms.room_id(h.ws)
+    assert len(h.q("select * from room")) == 1
+
+    # Room row was populated before view_version(), so version is already stable
+    st2, out2 = call(h, "GET", f"/v1/view?since={v['version']}&wait=0", None, t3_ot)
+    assert st2 == 204 and out2 is None
+
+
+def test_sidebar_bad_request_logs_warning_with_exc_info(make, caplog):
+    h = make()
+    st, issued = call(h, "POST", "/v1/operator", {"client": "t3"}, key=h.key())
+    assert st == 200
+    t3_ot = issued["operator_token"]
+
+    with caplog.at_level(logging.WARNING, logger="xmuse.api"):
+        st, out = call(h, "GET", "/v1/view?since=abc&wait=0", None, t3_ot)
+    assert st == 400 and out["error"] == "bad_request"
+
+    matched = [
+        r for r in caplog.records
+        if r.name == "xmuse.api" and r.levelno == logging.WARNING and "/v1/view" in r.getMessage()
+        and "bad_request" in r.getMessage()
+    ]
+    assert matched, f"expected xmuse.api warning log, got: {[r.getMessage() for r in caplog.records]}"
+    assert matched[-1].exc_info is not None and matched[-1].exc_info[0] is ValueError

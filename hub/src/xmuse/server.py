@@ -669,6 +669,7 @@ class Hub:
         if p.kind == "member" and path != "/v1/rebind":
             self.check_bound(p.member, session)
         if path == "/v1/view":
+            rooms.room_row(conn, self.ws)
             since, wait = int(query.get("since") or 0), min(max(float(query.get("wait", 25)), 0.0), 30.0)
             v = self.view_version()
             if since == v and wait:

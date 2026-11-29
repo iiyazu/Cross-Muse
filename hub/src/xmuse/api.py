@@ -135,6 +135,8 @@ def build(hub) -> FastAPI:
                 status, out = 400, {"error": e.code, "message": e.message}
             except (KeyError, TypeError, ValueError) as e:
                 status, out = 400, {"error": "bad_request", "message": repr(e)}
+                log.warning("sidebar %s %s from %s -> %s bad_request", method, path,
+                            request.client.host if request.client else "?", status, exc_info=True)
             except Exception as e:  # noqa: BLE001 - the sidebar needs a JSON answer
                 log.exception("unhandled error in %s %s", method, path)
                 status, out = 500, {"error": "internal_error", "message": f"{type(e).__name__}: {e}"}
