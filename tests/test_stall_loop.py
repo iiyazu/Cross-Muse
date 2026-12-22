@@ -52,3 +52,25 @@ def test_a_text_answer_to_the_hub_keeps_the_engine_alive(make):
     assert n["body"].startswith("claude-1 answered in text, not with xmuse_send:\n")
     assert h.q("select 1 from messages where via='auto_reply'") == []
     assert h.hub.loop.is_alive()
+
+
+def test_b_queued_during_a_is_taken_later_and_reminded_once(make):
+    """A is handed back while B waits; B then gets its own turn, which ends without a done: one notice, for B only."""
+    h = make([("boss", "claude", {"desktop": True}), ("a1", "claude")])
+    h.plan_claude({"as": "a1", "pause": 1.5, "calls": [["xmuse_done", {"summary": "A done", "next": "none"}]]}, {}, {})
+
+    def give(body):
+        return h.tool("boss", "xmuse_send", to="#room", mentions=["a1"], body=body, kind="handoff", why=WHY)["result"]["id"]
+    a = give("build A")
+    h.wait(lambda: h.q("select 1 from turns where state='running'"), what="A running")
+    b = give("build B")
+    h.wait(lambda: len(h.turns()) == 2 and not h.q("select 1 from turns where state='running'"), 20, "B's turn")
+    h.send("#room", "@a1 anything else?", mentions=["a1"])  # one more turn that says nothing about B
+    h.wait(lambda: len(h.turns()) == 3 and not h.q("select 1 from turns where state='running'"), 20, "third turn")
+    h.hub.engine.call(lambda: None)
+    assert [r["turn_id"] for r in h.q("select turn_id from deliveries where recipient='a1' and message_id in (?, ?)"
+                                      " order by message_id", a, b)] == [t["id"] for t in h.turns()[:2]]
+    assert [r["message_id"] for r in h.q("select message_id from handoff_returns")] == [a]
+    [n] = h.q("select id, body from messages where sender='hub' and kind='message'")
+    assert f"handoff #{b}:" in n["body"] and f"#{a}" not in n["body"]
+    assert len(h.q("select 1 from deliveries where message_id=? and wake=1", n["id"])) == 1

@@ -180,7 +180,8 @@ class Hub:
             return align.view(conn, self.cfg, agent, args.get("topic"), args.get("topic") or "")
         if name == "xmuse_done":
             out = mail.done(conn, agent, args["summary"], args["next"], args.get("declares"), args.get("stage"),
-                            outcome=args.get("outcome"), evidence=args.get("evidence"), cfg=self.cfg)
+                            outcome=args.get("outcome"), evidence=args.get("evidence"), cfg=self.cfg,
+                            answers=args.get("answers"))
             self.engine.kick()  # a result for the host, or a review handoff, may wake someone
             return out
         if name == "xmuse_share":

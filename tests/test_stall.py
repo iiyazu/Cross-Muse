@@ -5,7 +5,7 @@ is called directly with a fabricated turn row. The engine hook itself is one cal
 wake-cost test's neighbors running the full suite)."""
 import time
 
-from xmuse import stall
+from xmuse import db, stall
 from xmuse.adapters.base import TurnEnd
 
 WHY = {k: k for k in ("what", "why", "tradeoff", "open_questions", "next_action")}
@@ -27,7 +27,15 @@ def hand_off(h, who="coord", to="e1", body="do the thing"):
     return out["result"]["id"]
 
 
+def take(h, agent, turn_id=7):
+    """What engine admission records: the queued mail went into this turn."""
+    with h.conn() as c:
+        c.execute("update deliveries set state='done', turn_id=?, read_at=1 where recipient=? and wake=1"
+                  " and state='queued'", (turn_id, agent))
+
+
 def end_turn(h, agent, status, turn_id=7, error=None, session=None, cfg=None, reply=None):
+    take(h, agent, turn_id)
     turn = {"id": turn_id, "agent_id": agent, "error": error, "started_at": 0.0}
     stall.on_turn_end(h.conn(), h.hub.cfg if cfg is None else cfg, turn,
                       TurnEnd(turn_id, status, session, error=error, reply=reply))
@@ -85,8 +93,9 @@ def test_interrupted_with_rejected_command(make):
 
 def test_done_returned_stays_quiet(make):
     h = team(make)
-    hand_off(h)
     for outcome in ("completed", "blocked", "needs_alignment"):
+        hand_off(h)
+        take(h, "e1")
         d = h.tool("e1", "xmuse_done", summary="did it", next="coord", outcome=outcome)
         assert "result" in d, d
     end_turn(h, "e1", "succeeded")
@@ -243,3 +252,95 @@ def test_no_reply_adds_nothing(make):
     end_turn(h, "e1", "succeeded", reply="   ")
     [n] = hub_notes(h)
     assert n["body"].endswith("Decide: resend, reassign, or ask the user.")
+
+
+# --- each handoff on its own: only the done that answers it settles it -----------------------------------------
+
+def finish(h, agent="e1", **kw):
+    out = h.tool(agent, "xmuse_done", **{"summary": "did it", "next": "none", **kw})
+    assert "result" in out, out
+    return out["result"]
+
+
+def test_a_later_done_does_not_settle_another_handoff(make):
+    h = team(make)
+    a = hand_off(h, body="A")
+    take(h, "e1")
+    b = hand_off(h, body="B")  # queued while e1 works on A
+    assert finish(h)["answers"] == [a]
+    turn = {"id": 7, "agent_id": "e1", "error": None, "started_at": 0.0}
+    stall.on_turn_end(h.conn(), h.hub.cfg, turn, TurnEnd(7, "succeeded", None))
+    assert hub_notes(h) == []  # B has not reached e1 yet
+    for t in (8, 9, 10):
+        end_turn(h, "e1", "succeeded", turn_id=t)
+    [n] = told(h)
+    assert f"handoff #{b}:" in n["body"] and f"#{a}" not in n["body"]
+    assert len(hub_notes(h, like="%stopped again%")) == 1
+
+
+def test_a_peers_handoff_is_reminded_like_the_hosts(make):
+    h = team(make)
+    a, b = hand_off(h, body="from the host"), hand_off(h, who="e2", body="from a peer")
+    take(h, "e1")
+    finish(h, answers=[a])
+    end_turn(h, "e1", "succeeded")
+    [n] = told(h)
+    assert n["body"].startswith(f"[hub] e1 stopped without handing back handoff #{b}:")
+    assert h.q("select recipient from deliveries d join messages m on m.id=d.message_id where m.sender='hub'"
+               " and d.wake=1") == [{"recipient": "e2"}]
+
+
+def test_returning_the_newest_does_not_repeat_the_notice_for_the_older(make):
+    h = team(make)
+    a, b = hand_off(h, body="A"), hand_off(h, body="B")
+    end_turn(h, "e1", "succeeded")
+    finish(h, answers=[b])
+    end_turn(h, "e1", "succeeded", turn_id=8)
+    assert len(told(h)) == 1  # coord knew about both; what is left is the user's call
+    [u] = hub_notes(h, like="%stopped again%")
+    assert f"handoff #{a} after" in u["body"]
+
+
+def test_the_user_is_told_once_about_a_handoff_of_theirs(make):
+    h = team(make)
+    h.send("e1", "please do this", kind="handoff", why=WHY)
+    for t in (7, 8, 9):
+        end_turn(h, "e1", "succeeded", turn_id=t)
+    assert len(hub_notes(h)) == 1
+
+
+def test_only_a_handoff_a_turn_took_on_is_owed(make):
+    h = team(make)
+    turn = {"id": 7, "agent_id": "e1", "error": None, "started_at": 0.0}
+    for state, turn_id in (("queued", None), ("canceled", None), ("held", None), ("blocked", None)):
+        mid = hand_off(h, body=f"left {state}")
+        with h.conn() as c:
+            c.execute("update deliveries set state=?, turn_id=? where message_id=?", (state, turn_id, mid))
+    stall.on_turn_end(h.conn(), h.hub.cfg, turn, TurnEnd(7, "failed", None, error="start failed"))
+    assert hub_notes(h) == []
+
+
+def test_an_upgrade_reminds_nobody_of_old_handoffs(make):
+    h = team(make)
+    old = hand_off(h, body="old")
+    take(h, "e1")
+    with h.conn() as c:  # a done of the older rule: it named no handoff and settled all before it
+        c.execute("insert into messages(thread_id, sender, kind, body, chain_id, created_at)"
+                  " values('dm:e1+human', 'e1', 'done', 'x', 1, 1)")
+    open_ = hand_off(h, body="after that done")
+    take(h, "e1", turn_id=8)
+    late = hand_off(h, body="still queued")
+    with h.conn() as c:
+        c.execute("insert into messages(thread_id, sender, kind, body, chain_id, created_at, outcome)"
+                  " values('dm:e1+human', 'e1', 'done', 'x', 1, 1, 'progress')")
+        c.execute("drop table handoff_returns")
+    before = h.q("select count(*) n from messages")
+    db.init(h.state / "hub.db").close()
+    db.init(h.state / "hub.db").close()  # only the first start seeds the table
+    assert h.q("select message_id, member, result_id from handoff_returns") == [
+        {"message_id": old, "member": "e1", "result_id": None}]
+    assert h.q("select count(*) n from messages") == before
+    turn = {"id": 8, "agent_id": "e1", "error": None, "started_at": 0.0}
+    stall.on_turn_end(h.conn(), h.hub.cfg, turn, TurnEnd(8, "succeeded", None))
+    [n] = told(h)
+    assert f"handoff #{open_}:" in n["body"] and f"#{late}" not in n["body"]

@@ -279,3 +279,28 @@ def test_reply_to_the_users_message_wakes_nobody(make):
     m1 = h.send("#g", "take out the trash")["id"]
     r = h.tool("claude-2", "xmuse_send", to="#g", body="done", reply_to=m1)["result"]
     assert _wakes(h, r["id"]) == {"claude-1": 0, "claude-3": 0}
+
+
+def test_an_unaddressed_group_message_wakes_nobody_and_the_other_routes_still_do(make):
+    h = three(make)
+    for a in ("claude-1", "claude-2", "claude-3"):
+        pause(h, a)
+    for send in (lambda **k: h.send("#g", "hello", **k), lambda **k: h.tool("claude-1", "xmuse_send", to="#g",
+                                                                            body="hello", **k)["result"]):
+        out = send()
+        assert out["woken"] == [] and set(_wakes(h, out["id"]).values()) == {0}
+        assert {r["state"] for r in h.q("select state from deliveries where message_id=?", out["id"])} == {"passive"}
+    assert h.send("#g", "you", mentions=["claude-2"])["woken"] == ["claude-2"]
+    assert h.send("claude-2", "a DM")["woken"] == ["claude-2"]
+    assert h.q("select 1 from turns") == []
+
+
+def test_answers_is_an_optional_list_of_message_ids():
+    prop = tools.BY_NAME["xmuse_done"]["inputSchema"]
+    assert prop["properties"]["answers"]["items"] == {"type": "integer"} and "answers" not in prop["required"]
+    good = {"summary": "s", "next": "none", "answers": [10]}
+    assert tools.validate("xmuse_done", good) == good
+    with pytest.raises(ToolError, match=r"answers\[0\] must be a integer"):
+        tools.validate("xmuse_done", {**good, "answers": ["E10"]})
+    plain = {t["name"]: t for t in tools.tools_for({"info_layer": "off"})}  # no handoffs there, nothing to answer
+    assert "answers" not in plain["xmuse_done"]["inputSchema"]["properties"]

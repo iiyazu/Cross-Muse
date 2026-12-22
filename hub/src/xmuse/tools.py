@@ -24,7 +24,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}, "required": []}},
     {"name": "xmuse_send",
      "description": "Send a message. to = peer id (DM), 'human', or a group thread like '#task'. In a group, list the peers "
-                    "who must act in `mentions`; only they (and the thread owner) are woken.",
+                    "who must act in `mentions`: a plain message wakes only them.",
      "inputSchema": {"type": "object", "required": ["to", "body"], "properties": {
          "to": _s("peer id, 'human', or '#thread'"),
          "body": _s("message text"),
@@ -76,6 +76,10 @@ TOOLS = [
                      "description": "default completed (done as asked, nothing new to agree on); needs_alignment: a "
                                     "contract, convention or decision must change or an assumption affects others; "
                                     "blocked: you cannot go on, or checks fail; progress: an interim report"},
+         "answers": {"type": "array", "items": {"type": "integer"},
+                     "description": "ids of the handoff messages this result hands back, e.g. [10] (message ids, not E "
+                                    "numbers); the others stay open. Leave it out when this turn brought you one "
+                                    "handoff or none; required when it brought several"},
          "stage": {"type": "string", "enum": ["plan", "part", "integrated", "fix"],
                    "description": "only in a plan-split-integrate run: the phase you finish (planner: plan, "
                                   "integrated; executor: part, fix)"},
@@ -84,11 +88,13 @@ TOOLS = [
                                 "properties": {"kind": {"type": "string", "enum": DECLARE}, "statement": _s("one sentence"),
                                                "scope": _s(SCOPE), "supersedes": _s("entry id (E7) replaced")}}},
          "evidence": {"type": "array", "description": "what backs your claim of success; the hub checks it against "
-                                                      "this turn's log (a test or command must have run here, a diff "
-                                                      "file must have been written here)",
+                                                      "this turn's log. diff: a file you changed with an edit tool "
+                                                      "this turn. For a file a shell command wrote, run a command that "
+                                                      "checks its content and give that command with its exit code. "
+                                                      "test/command: only the last run of that exact command counts",
                       "items": {"type": "object", "additionalProperties": False, "required": ["kind", "ref"],
                                 "properties": {"kind": {"type": "string", "enum": EVIDENCE},
-                                               "ref": _s("the command line (test, command) or the file path (diff)"),
+                                               "ref": _s("the whole command line exactly as you ran it (test, command) or the file path (diff)"),
                                                "result": _s("the result you claim, e.g. 'passed', 'exit 0'")}}}}}},
     {"name": "xmuse_share", "description": "Share a private message the user sent you with a peer or thread. Needs the "
                                            "user's approval unless they already allowed it.",
@@ -144,6 +150,7 @@ def tools_for(cfg: dict) -> list[dict]:
                 props.pop(k, None)
         if t["name"] == "xmuse_done":
             props.pop("declares", None)
+            props.pop("answers", None)
         out.append(t)
     return out
 
