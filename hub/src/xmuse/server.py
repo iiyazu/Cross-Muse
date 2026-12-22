@@ -21,6 +21,7 @@ from . import share, snapshot, threads
 from . import wakepack
 from . import otel_remote
 from . import room as rooms
+from .adapters import t3
 from .adapters.agy import AgyDriver
 from .adapters.t3 import ApprovalGoneError, T3Driver
 from .adapters.claude import ClaudeDriver
@@ -887,6 +888,26 @@ class Hub:
 
     def act_resume(self, p: rooms.Principal, b: dict) -> dict:
         return self.admin_resume({"agent": self._member(b.get("member"))["id"]})
+
+    def act_permission(self, p: rooms.Principal, b: dict) -> dict:
+        """The user picks a T3 member's permission level (null: back to the room's). It applies from the next turn; a
+        running turn keeps the level it started with. Operator only: a member must not widen its own."""
+        a, mode = self._member(b.get("member")), b.get("mode")
+        if a["vendor"] != "t3":
+            raise rooms.ApiError(400, "bad_request", f"{a['id']} is not a T3 member: its permissions are not set here")
+        if "mode" not in b or (mode is not None and mode not in t3.RUNTIME_MODES):
+            raise rooms.ApiError(400, "bad_request", f"mode must be null or one of: {', '.join(t3.RUNTIME_MODES)}")
+        conn = self.db()
+        with db.tx(conn):
+            if mode is None:
+                conn.execute("update agents set settings=json_remove(coalesce(settings, '{}'), '$.t3_runtime_mode')"
+                             " where id=?", (a["id"],))
+            else:
+                conn.execute("update agents set settings=json_set(coalesce(settings, '{}'), '$.t3_runtime_mode', ?)"
+                             " where id=?", (mode, a["id"]))
+        mode, source = t3.runtime_mode(self.cfg, self._member(a["id"]))
+        rooms.notice(conn, f"{a['id']} 的权限等级：{mode}" + ("（跟随房间）" if source == "room" else "") + "，下一回合生效")
+        return {"ok": True, "mode": mode, "source": source}
 
     def act_transfer_host(self, p: rooms.Principal, b: dict) -> dict:
         a, conn = self._member(b.get("member")), self.db()

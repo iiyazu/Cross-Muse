@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 
 from . import align, auth, config, db, dispatch, evidence, mail, share
 from . import threads as groups
+from .adapters import t3
 from .auth import digest
 from .config import HUMAN, VIA_CLI
 from .tools import ToolError
@@ -29,7 +30,8 @@ TIMELINE_N = 50
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I/L: read aloud and typed by hand
 MEMBER_ACTS = {"say", "ack"}
 ACTS = {"invoke", "say", "ack", "approve", "invite", "remove", "pause", "resume", "transfer_host", "align", "share_mark",
-        "member_add", "member_edit", "wake_host", "promote", "read", "brief", "compact", "stop", "retract", "models"}
+        "member_add", "member_edit", "wake_host", "promote", "read", "brief", "compact", "stop", "retract", "models",
+        "permission"}
 ACTS |= groups.ACTS  # T2 private groups
 
 
@@ -198,6 +200,14 @@ def _context(conn, agent_id: str) -> dict:
             "compacting": bool(s and s[0]), "compacted": compacted}
 
 
+def _permission(cfg: dict, a: dict) -> dict:
+    """A T3 member's permission level, whether it is its own or the room's, and what the room's is."""
+    if a["vendor"] != "t3":
+        return {}
+    mode, source = t3.runtime_mode(cfg, a)
+    return {"permission": {"mode": mode, "source": source, "room": t3.runtime_mode(cfg, {"settings": None})[0]}}
+
+
 def members(conn, cfg: dict) -> list[dict]:
     since, out = db.now() - 3600, []
     prog = cfg.get("_progress") or {}
@@ -210,7 +220,7 @@ def members(conn, cfg: dict) -> list[dict]:
         pe = running and prog.get(running[0])
         out.append({"id": a["id"], "vendor": a["vendor"], "model": a["model"], "role": a["role"],
                     "description": a["description"], "status": _status(conn, a, online), "online": online,
-                    "paused": bool(a["paused"]), "unread": _unread(conn, a["id"]), "tokens_hour": tokens,
+                    "paused": bool(a["paused"]), **_permission(cfg, a), "unread": _unread(conn, a["id"]), "tokens_hour": tokens,
                     "tokens_hour_cap": int(cfg.get("agent_hourly_tokens") or 0),
                     "wakes_hour": dispatch.wakes_hour(conn, a, since),
                     # T8a H5: deliveries asking for a wake that it has not taken yet

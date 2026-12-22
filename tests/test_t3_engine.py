@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from xmuse import evidence
+from xmuse import db, evidence
 from xmuse.adapters import t3
 from xmuse.adapters.base import Usage
 
@@ -47,7 +47,7 @@ def test_a_wake_starts_a_thread_then_continues_it(make, tmp_path):
     assert first["threadId"] is None and first["threadIdForNew"] == tid1
     assert (first["commandId"], first["messageId"]) == (f"xmuse:{uid}:turn:1", f"xmuse-{uid}-turn-1")
     assert (first["instanceId"], first["model"], first["runtimeMode"]) == ("claudeAgent", "claude-haiku-5-5",
-                                                                          "full-access")
+                                                                          "auto")
     assert first["workspace"] == str(h.ws) and "ping" in first["text"]
     assert second["threadId"] == tid1 and second["commandId"] == f"xmuse:{uid}:turn:2"
     assert [t["state"] for t in h.turns()] == ["succeeded", "succeeded"]
@@ -839,3 +839,72 @@ def test_concurrent_approvals_group_notices_re_notify_after_clear_and_isolate_me
     unanchored_notices = h.q("select body from messages where kind='notice' and thread_id='dm:a1+human'"
                              " and body like '%req-unanchored-%'")
     assert len(unanchored_notices) == 2
+
+
+def test_each_member_has_its_own_permission_level(make, tmp_path):
+    from test_room import act, call, view
+    h = t3_make(make, tmp_path, agents=(("c1", "t3"), ("g1", "t3")))
+    operator = call(h, "POST", "/v1/operator", {"client": "t3"}, key=h.key())[1]["operator_token"]
+
+    def level(member):
+        return next(m["permission"] for m in view(h, operator)[1]["members"] if m["id"] == member)
+
+    def asked(member):
+        plan(h, {})
+        h.send(member, "go")
+        h.wait_quiet()
+        return calls(h)[-1]["runtimeMode"]
+
+    assert level("c1") == {"mode": "auto", "source": "room", "room": "auto"} and asked("c1") == "auto"
+    st, out = act(h, operator, act="permission", member="g1", mode="full-access")
+    assert (st, out["mode"], out["source"]) == (200, "full-access", "member")
+    assert asked("g1") == "full-access" and asked("c1") == "auto"  # the other member is untouched
+    assert act(h, operator, act="permission", member="c1", mode="approval-required")[0] == 200
+    assert asked("c1") == "approval-required"  # the existing T3 thread follows on its next turn
+    assert act(h, operator, act="permission", member="c1", mode=None)[1]["source"] == "room" and asked("c1") == "auto"
+    for bad in ({"mode": "turbo"}, {"mode": ""}, {}):
+        assert act(h, operator, act="permission", member="g1", **bad)[0] == 400
+    # a member's own token cannot widen anyone's level
+    assert act(h, h.token("c1"), act="permission", member="c1", mode="full-access")[0] == 403
+    assert level("c1")["mode"] == "auto" and level("g1")["mode"] == "full-access"
+
+
+def test_the_room_level_applies_to_members_without_their_own_choice(make, tmp_path):
+    cfg = {"t3": {"runtime_mode": "approval-required"}}
+    assert t3.runtime_mode(cfg, {"settings": "{}"}) == ("approval-required", "room")
+    assert t3.runtime_mode(cfg, {"settings": '{"t3_runtime_mode": "auto"}'}) == ("auto", "member")
+    assert t3.runtime_mode({}, {"settings": None}) == ("auto", "room")
+    # a value T3 does not know never widens anything
+    assert t3.runtime_mode({}, {"settings": '{"t3_runtime_mode": "yolo"}'}) == ("approval-required", "member")
+
+
+def test_adding_a_member_again_keeps_its_permission_level(make, tmp_path):
+    from xmuse.init import add_agent
+    h = t3_make(make, tmp_path)
+    model = h.q("select model from agents where id='c1'")[0]["model"]
+    add_agent(h.state, "c1", "t3", model, settings={"t3_runtime_mode": "approval-required"})
+    a = add_agent(h.state, "c1", "t3", model)
+    assert db.settings(a)["t3_runtime_mode"] == "approval-required"
+    assert db.settings(add_agent(h.state, "c1", "t3", model, settings={"t3_runtime_mode": "auto"}))["t3_runtime_mode"] == "auto"
+    with pytest.raises(SystemExit):
+        add_agent(h.state, "c1", "t3", model, settings={"t3_runtime_mode": "yolo"})
+
+
+def test_the_cli_sets_a_permission_level(make, tmp_path):
+    import os
+    import subprocess
+    from xmuse import config
+    from xmuse.doctor import t3_checks
+    h = t3_make(make, tmp_path)
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-m", "xmuse", "--ws", str(h.ws), *args], capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(Path(t3.__file__).parents[2])}, timeout=30)
+
+    out = run("permission", "c1", "turbo")
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"ok": True, "mode": "full-access", "source": "member"}
+    agents = [dict(a) for a in h.q("select * from agents")]
+    assert "c1=full-access" in next(c for c in t3_checks(config.load(h.state), agents) if c.name == "t3 runtime_mode").detail
+    assert json.loads(run("permission", "c1", "room").stdout)["mode"] == "auto"
+    assert run("permission", "c1", "yolo").returncode != 0

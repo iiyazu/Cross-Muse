@@ -72,6 +72,23 @@ Use the main editor for normal messages. Type `@` to choose who wakes. An unaddr
 group message is delivered without waking anyone. **成员与详情** opens member controls and version details.
 Room-wide approvals appear inline above the editor with the existing confirmation flow.
 
+### Permission level per member
+
+Pick a level on the member's card in **成员与详情**, with `xmuse permission <member> <level>`, or with
+`--permission` when adding it. It applies from the member's next turn. Only the user can change it.
+A member without its own choice follows the room's `t3.runtime_mode`; without that setting it runs at `auto`.
+
+| Level | Claude | Codex | Antigravity |
+| --- | --- | --- | --- |
+| `approval-required` | default (asks) | read-only sandbox, asks | default (asks) |
+| `auto-accept-edits` | acceptEdits | workspace-write, asks beyond it | edits run, the rest asks |
+| `auto` (default) | auto | workspace-write, requests go to Codex's own reviewer | agy's own Auto, what it sends still asks |
+| `full-access` (alias `turbo`) | bypassPermissions | no sandbox, no approvals | Turbo: nothing asks |
+
+These are T3's own runtime modes. If a provider does not offer the chosen level (an Antigravity version without Auto),
+the turn runs at the widest narrower one, here `auto-accept-edits`, and the card says so. It never becomes `full-access`.
+After a change, send the member a normal message before running a Skill or command in its session.
+
 For a Codex Skill or an Antigravity command, first establish the member's native session
 in this conversation with an ordinary mention. In **群聊 · Skill / 命令**, select one
 member and then a discovered action. Add any arguments after the inserted name and click

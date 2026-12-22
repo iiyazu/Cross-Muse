@@ -23,7 +23,8 @@ use; this adapter runs it once per turn. Two ways for the member to reach xmuse 
 
 Configuration (config.json "t3"): port, token_file (a T3 bearer token with orchestration:read/operate scopes,
 from `t3 auth session issue`), bridge (path to xmuse-bridge.ts in the T3 checkout), node (a Node new enough
-for that checkout), runtime_mode (T3 runtime mode for new threads, default "full-access"), timeout (s),
+for that checkout), runtime_mode (the room's T3 permission level for members that have not chosen their own,
+default "auto"; a member's choice is settings.t3_runtime_mode, see runtime_mode()), timeout (s),
 tools ("t3mcp" | "project", default "t3mcp").
 """
 import json
@@ -83,7 +84,8 @@ def _config_rejection_message(spec: TurnSpec, raw_error: str) -> str | None:
 # Its tokens are not counted in the turn's usage (the bridge reports the wake's run only).
 WARMUP = ("[xmuse] Warm-up: this message only gives your tools time to connect; your task arrives in the next "
           "message. Reply with the single word READY. Do not run commands or call tools.")
-RUNTIME_MODES = ("full-access", "approval-required", "auto-accept-edits", "auto")
+RUNTIME_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")  # T3's RuntimeMode, narrowest first
+DEFAULT_RUNTIME_MODE = "auto"
 TOOLS_MODES = ("t3mcp", "project")
 # The bridge that can bind a thread (F2a) has its turn logic in a sibling module; the 1b bridge is one file. Checking
 # the sibling's presence tells the two apart without reading the bridge (a comment in it may mention bindThread).
@@ -174,11 +176,20 @@ def room_uid(state: Path) -> str:
 def settings(cfg: dict) -> dict:
     t = dict(cfg.get("t3") or {})
     t.setdefault("port", 47731)
-    t.setdefault("runtime_mode", "full-access")
+    t.setdefault("runtime_mode", DEFAULT_RUNTIME_MODE)
     t.setdefault("timeout", cfg.get("turn_timeout", 1800))
     t.setdefault("node", "node")
     t.setdefault("tools", "t3mcp")
     return t
+
+
+def runtime_mode(cfg: dict | None, agent: dict) -> tuple[str, str]:
+    """(mode, source) the member's next turn asks T3 for: its own choice ("member"), else the room's ("room"). A stored
+    value T3 does not know counts as the narrowest mode, never as a wider one. The bridge steps a mode the provider
+    does not offer down to the widest narrower one it does."""
+    own = db.settings(agent).get("t3_runtime_mode")
+    mode, source = (own, "member") if own is not None else (settings(cfg or {}).get("runtime_mode"), "room")
+    return (mode if mode in RUNTIME_MODES else RUNTIME_MODES[0]), source
 
 
 def tools_mode(cfg: dict | None) -> str:
@@ -375,7 +386,7 @@ class T3Headless:
         mcp = tools_mode(self.cfg) == "t3mcp"
         req = {"port": t["port"], "tokenFile": str(t["token_file"]), "workspace": str(spec.cwd),
                 "threadId": spec.session, "threadIdForNew": f"xmuse-{uid}-{spec.agent['id']}-t{spec.turn_id}",
-                "instanceId": instance, "model": slug, "runtimeMode": t["runtime_mode"],
+                "instanceId": instance, "model": slug, "runtimeMode": runtime_mode(self.cfg, spec.agent)[0],
                 "title": f"xmuse {spec.agent['id']}", "commandId": f"xmuse:{uid}:turn:{spec.turn_id}",
                 "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"]),
                 "warmup": (WARMUP if spec.session is None and instance.startswith("antigravity") and not mcp

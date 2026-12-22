@@ -545,9 +545,11 @@ def t3_checks(cfg: dict, agents: list[dict], state: Path | None = None) -> list[
     mode = t.get("runtime_mode")
     if mode not in t3.RUNTIME_MODES:
         out.append(Check(bad, "t3 runtime_mode", f"unknown mode {mode!r} (expected one of {', '.join(t3.RUNTIME_MODES)})",
-                         'set "t3.runtime_mode" in config.json to "full-access" or "approval-required"'))
+                         'set "t3.runtime_mode" in config.json to one of them, or remove it for "auto"'))
     else:
-        out.append(Check("ok", "t3 runtime_mode", str(mode)))
+        seats = ", ".join(f"{a['id']}={m}" for a in agents if a["vendor"] == "t3"
+                          for m, src in [t3.runtime_mode(cfg, a)] if src == "member")
+        out.append(Check("ok", "t3 runtime_mode", f"{mode}" + (f" (own choice: {seats})" if seats else "")))
     # T3 server reachability
     port = t.get("port")
     url = f"http://127.0.0.1:{port}/"

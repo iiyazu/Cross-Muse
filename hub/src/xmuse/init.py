@@ -219,6 +219,9 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
     effort = settings.get("t3_reasoning_effort")
     if effort is not None and (vendor != "t3" or effort not in t3.REASONING_EFFORTS):
         raise SystemExit("--t3-reasoning-effort requires --vendor t3 and a supported Codex effort")
+    mode = settings.get("t3_runtime_mode")
+    if mode is not None and (vendor != "t3" or mode not in t3.RUNTIME_MODES):
+        raise SystemExit(f"--permission requires --vendor t3 and one of: {', '.join(t3.RUNTIME_MODES)}, turbo")
     if "cwd" in settings and vendor not in ("claude", "opencode", "dsh", "agy", "t3"):
         raise SystemExit("--cwd is only for member agents (claude, opencode, dsh, agy, t3)")
     if settings.get("effort") and vendor != "claude":
@@ -278,6 +281,8 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
             "dsh runs as a Windows app and its sandbox cannot write through the wsl.localhost UNC form "
             "(probe 2026-10-10: ENOTSUP on file writes); move the workspace under /mnt/c/ and retry")
     s = {"allowed_tools": cfg.get("claude_allow", CLAUDE_ALLOW)} if vendor == "claude" else {}
+    if old and "t3_runtime_mode" in db.settings(old):  # re-adding a member must not quietly undo the user's choice
+        s["t3_runtime_mode"] = db.settings(old)["t3_runtime_mode"]
     s.update(settings)
     with db.tx(conn):
         if old:  # re-add: new settings, same token and history

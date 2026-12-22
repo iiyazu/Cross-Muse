@@ -489,9 +489,12 @@ def main(argv=None) -> None:
                                             "workspace root (claude: one member per directory)")
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                    help="--vendor claude headless: passed to claude --effort; ignored for other vendors")
-    from .adapters.t3 import REASONING_EFFORTS
+    from .adapters.t3 import REASONING_EFFORTS, RUNTIME_MODES
     p.add_argument("--t3-reasoning-effort", choices=REASONING_EFFORTS,
                    help="explicit Codex reasoning effort for a --vendor t3 seat")
+    p.add_argument("--permission", choices=[*RUNTIME_MODES, "turbo"],
+                   help="permission level of a --vendor t3 seat (turbo = full-access: nothing asks). Default: the room's "
+                        "t3.runtime_mode, else auto")
     p.add_argument("--extra-mcp", type=Path, help="dsh / opencode headless: JSON file with a list of extra stdio MCP "
                                                   'servers [{"name", "command", "args", "env"}] (dsh run overlay, '
                                                   "opencode instance config)")
@@ -516,6 +519,10 @@ def main(argv=None) -> None:
     p.add_argument("--thread")
     p = sub.add_parser("resume")
     p.add_argument("--agent", required=True)
+    p = sub.add_parser("permission", help="set a T3 member's permission level from its next turn on")
+    p.add_argument("agent")
+    p.add_argument("mode", choices=[*RUNTIME_MODES, "turbo", "room"],
+                   help="turbo = full-access (nothing asks); room = follow the room's t3.runtime_mode, else auto")
     p = sub.add_parser("thread", help="thread <id> --owner <agent> | thread close <id>")
     p.add_argument("id")
     p.add_argument("tid", nargs="?")
@@ -646,6 +653,8 @@ def main(argv=None) -> None:
             st["effort"] = a.effort
         if a.t3_reasoning_effort:
             st["t3_reasoning_effort"] = a.t3_reasoning_effort
+        if a.permission:
+            st["t3_runtime_mode"] = "full-access" if a.permission == "turbo" else a.permission
         agent = add_agent(state, a.id, a.vendor, a.model, a.role, st or None, a.description)
         if a.allow:
             conn = db.connect(state / "hub.db")
@@ -668,6 +677,9 @@ def main(argv=None) -> None:
         print(json.dumps(call(state, "/v1/admin/stop", {"agent": a.agent, "thread": a.thread})))
     elif a.cmd == "resume":
         print(json.dumps(call(state, "/v1/admin/resume", {"agent": a.agent})))
+    elif a.cmd == "permission":
+        mode = {"turbo": "full-access", "room": None}.get(a.mode, a.mode)
+        print(json.dumps(act(state, {"act": "permission", "member": a.agent, "mode": mode})))
     elif a.cmd == "thread" and a.id == "close":
         print(json.dumps(call(state, "/v1/admin/close", {"id": a.tid})))
     elif a.cmd == "thread":
