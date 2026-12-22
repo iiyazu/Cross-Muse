@@ -221,8 +221,11 @@ def test_t3_turn_log_streams_evidence_while_turn_runs(make, tmp_path):
 
     h.send("c1", "run nonexistent")
     h.wait_quiet()
-    mid2 = h.q("select id from messages where kind='done' order by id")[1]["id"]
-    st, problems = evidence.status(h.conn(), mid2)
+    # The missing reference must not consume the final receipt. Check the underlying
+    # verdict separately, since the tool now asks for correction before recording.
+    assert h.q("select id from messages where kind='done'") == [{"id": mid1}]
+    turn = h.q("select * from turns order by id desc limit 1")[0]
+    st, problems = evidence.check(h.conn(), turn, [{"kind": "test", "ref": "pytest nonexistent"}])
     assert st == "unverified" and "not run in this turn" in problems[0]
 
 
@@ -723,6 +726,16 @@ def test_member_diagnostic_unknown_outcome_and_native_invocation_never_replay(ma
     assert tid
 
 
+def test_config_words_in_runtime_failure_do_not_pause(make, tmp_path):
+    h = t3_make(make, tmp_path, agents=(("c1", "t3"),))
+    plan(h, {"result": {"status": "failed", "runStatus": "failed", "commands": 0, "fileChanges": 0,
+                        "runError": "invalid model in fixture; check codex path and restart T3"}})
+    h.send("c1", "ordinary failure")
+    h.wait_quiet()
+    assert h.q("select paused from agents where id='c1'") == [{"paused": 0}]
+    assert h.q("select state from deliveries where recipient='c1'") == [{"state": "failed"}]
+
+
 def test_single_bad_member_model_does_not_block_hub_precheck(make, tmp_path):
     """Single broken member model must not escalate into a global Hub precheck failure."""
     import http.server
@@ -744,6 +757,7 @@ def test_single_bad_member_model_does_not_block_hub_precheck(make, tmp_path):
         h.add_raw("bad", "t3", {"model": "broken-no-slash"})
         assert h.hub.precheck() == []
         # When woken, only `bad` pauses with fix guidance; `good` works normally.
+        assert h.q("select id from messages where thread_id='dm:bad+human' and body like '%provider/model%'")
         plan(h, {"result": {"reply": "good ok"}})
         h.send("bad", "hi bad")
         h.wait(

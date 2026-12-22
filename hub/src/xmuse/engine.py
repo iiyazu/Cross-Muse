@@ -632,9 +632,9 @@ class Engine:
                 log.exception("auto-approve failed; asking the human")
         if not inserted:
             return
-        if has_group and had_pending_in_group:
+        if has_group and had_pending_in_group and not mail._desktop_agents(conn):
             # Same (member, thread, triggering message) group already has pending approvals:
-            # keep every row in `approvals` for per-ID approval & card updates, without repeating DM notices.
+            # Web cards update live. Desktop relays need each request ID and prompt in their inbox.
             return
         via_t3 = " (or approve directly in the T3 client)" if row["vendor"] == "t3" else ""
         mail.notice(conn, mail.dm_id(agent_id or "unknown", HUMAN),

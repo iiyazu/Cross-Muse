@@ -719,14 +719,20 @@ def test_failed_t3_start_preserves_passive_read_at_and_delivers_on_retry(make, t
     assert h.q("select read_at from deliveries where message_id=? and recipient='gpt'", note1["id"]) == [{"read_at": None}]
     assert h.q("select id from sessions where agent_id='gpt' and state='current' and vendor_session is null") == []
 
-    # Retry after project is registered: fresh turn MUST carry CEDAR-7Q4.
+    # A mention cannot silently override a pause. Resume retries the original queued work.
+    assert h.q("select paused from agents where id='gpt'") == [{"paused": 1}]
+    assert h.q("select 1 from messages where body like '%xmuse resume --agent gpt%'")
     st, _ = act(h, operator, act="say", to="#room", text="@gpt retry banner code", mentions=["gpt"])
     assert st == 200
+    h.wait_quiet()
+    assert len(h.turns()) == 1
+    h.admin("resume", agent="gpt")
     h.wait_quiet()
     assert [(t["agent_id"], t["state"]) for t in h.turns()] == [("gpt", "failed"), ("gpt", "succeeded")]
     retry_call = calls(h)[1]
     assert retry_call["threadId"] is None  # fresh retry, not fooled by a phantom session
     assert "CEDAR-7Q4" in retry_call["text"]
+    assert retry_call["text"].count("@gpt reply with the banner code") == 1
     assert h.q("select read_at from deliveries where message_id=? and recipient='gpt'", note1["id"])[0]["read_at"] is not None
 
     # Resumed session failure-retry must also keep unread passive messages until turn succeeds.

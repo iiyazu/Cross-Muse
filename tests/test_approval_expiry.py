@@ -119,3 +119,10 @@ def test_expiring_group_allows_next_approval_in_same_group_to_renotify(make, mon
     notices = [n["body"] for n in h.q("select body from messages where kind='notice' and body like '%per_g%'")]
     assert any("per_g3" in b for b in notices)
     assert not any("per_g4" in b for b in notices)
+    # A desktop relay cannot see web cards, so it must receive subsequent IDs and prompts.
+    monkeypatch.setattr("xmuse.mail._desktop_agents", lambda conn: ["desktop"])
+    h.hub.engine._on_approval(
+        "opencode-1", "ses_1",
+        {"id": "per_g5", "action": "shell", "resources": ["git push origin main"], "current_run": True},
+    )
+    assert h.q("select id from messages where kind='notice' and body like '%git push origin main%per_g5%'")

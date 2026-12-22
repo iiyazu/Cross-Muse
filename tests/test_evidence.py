@@ -258,7 +258,7 @@ def test_done_records_the_check_and_the_view_shows_it(make):
         conn.execute("update turns set state='succeeded'")
     running_turn(h, "dev", lines=CLAUDE)
     done(h, "dev", summary="again", evidence=[{"kind": "test", "ref": "pytest tests/test_b.py", "result": "passed"},
-                                              {"kind": "command", "ref": "make zzz", "result": "ok"}])
+                                              {"kind": "command", "ref": "pytest tests/test_b.py", "result": "exit 0"}])
     with db.tx(conn):  # one final done per turn: the third report is a turn of its own
         conn.execute("update turns set state='succeeded'")
     running_turn(h, "dev", lines=CLAUDE)
@@ -338,10 +338,21 @@ def test_an_unverified_claim_is_relabelled_blocked_and_not_reviewed(make):
     roster(h, rev="reviewer")
     running_turn(h, "dev", lines=CLAUDE)
     out = done(h, "dev", summary="added a.py", evidence=[{"kind": "diff", "ref": "src/a.py", "result": "created"},
-                                                       {"kind": "test", "ref": "pytest nothing", "result": "passed"}])
+                                                       {"kind": "test", "ref": "pytest tests/test_b.py", "result": "passed"}])
     assert (out["evidence_status"], out["outcome"], out["outcome_by"]) == ("unverified", "blocked", "hub")
-    assert "not run in this turn: 'pytest nothing'" in out["outcome_reason"]
+    assert "exited 1" in out["outcome_reason"]
     assert "review" not in out and not handoffs(h)
+
+
+def test_correct_command_reference_before_final_receipt(make):
+    h = make([("dev", "dsh", FG)])
+    cmd = "cd app && pytest -q"
+    running_turn(h, "dev", "t3_bridge", [t3_cmd(cmd, "", 0)])
+    err = h.tool("dev", "xmuse_done", summary="ok", next="none",
+                 evidence=[ev("test", "pytest -q", "passed")])["error"]
+    assert err["code"] == "invalid_arguments" and "exact full command" in err["message"]
+    assert not h.q("select id from messages where kind='done'")
+    assert done(h, "dev", evidence=[ev("test", cmd, "passed")])["evidence_status"] == "verified"
 
 
 def test_no_transcript_does_not_relabel(make):

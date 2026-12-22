@@ -282,8 +282,9 @@ def answering(conn, member: str, turn: dict | None, answers: list | None, final:
     here = here or {m["thread_id"] for m in list(got.values())[:1]}
     bad = [f"#{i} is not a handoff you received" if i not in got else
            f"#{i} was already handed back by #{got[i]['result_id']}" if got[i]["result_id"] else
+           f"#{i} is no longer open" if got[i]["closed"] or not got[i]["live"] else
            f"#{i} belongs to another thread ({got[i]['thread_id']})"
-           for i in answers if i not in got or got[i]["result_id"] or got[i]["thread_id"] not in here]
+           for i in answers if i not in got or got[i]["closed"] or not got[i]["live"] or got[i]["thread_id"] not in here]
     if bad:
         raise ToolError("invalid_arguments", (
             f"not recorded, answers: {'; '.join(bad)}. Call xmuse_done again with only handoffs that are open here"

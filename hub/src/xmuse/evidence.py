@@ -364,7 +364,10 @@ def contradicted(problems: list | None) -> list:
 
 
 def require_edits(problems: list[str]) -> None:
-    """Refuse a done whose diff evidence has no edit event, before anything is recorded."""
+    """Let the caller correct missing references before consuming the final receipt."""
+    if missing := [p for p in problems if p.startswith(("test not run in this turn:", "command not run in this turn:"))]:
+        raise ToolError("invalid_arguments", "Not recorded. Retry xmuse_done with the exact full command "
+                        "(including cd, flags and pipelines), or run the check first: " + "; ".join(missing))
     if missing := [p for p in problems if p.startswith(NO_EDIT)]:
         raise ToolError("invalid_arguments", (
             f"not recorded, no edit event in this turn's log (未记录编辑，请核验): {'; '.join(missing)}. If a shell command "

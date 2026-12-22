@@ -322,7 +322,8 @@ def test_only_a_handoff_a_turn_took_on_is_owed(make):
 
 def test_an_upgrade_reminds_nobody_of_old_handoffs(make):
     h = team(make)
-    old = hand_off(h, body="old")
+    old = hand_off(h, who="e2", body="old")
+    outstanding = hand_off(h, body="host still waiting")
     take(h, "e1")
     with h.conn() as c:  # a done of the older rule: it named no handoff and settled all before it
         c.execute("insert into messages(thread_id, sender, kind, body, chain_id, created_at)"
@@ -340,7 +341,9 @@ def test_an_upgrade_reminds_nobody_of_old_handoffs(make):
     assert h.q("select message_id, member, result_id from handoff_returns") == [
         {"message_id": old, "member": "e1", "result_id": None}]
     assert h.q("select count(*) n from messages") == before
+    assert "no longer open" in h.tool("e1", "xmuse_done", summary="old", next="none",
+                                      answers=[old])["error"]["message"]
     turn = {"id": 8, "agent_id": "e1", "error": None, "started_at": 0.0}
     stall.on_turn_end(h.conn(), h.hub.cfg, turn, TurnEnd(8, "succeeded", None))
     [n] = told(h)
-    assert f"handoff #{open_}:" in n["body"] and f"#{late}" not in n["body"]
+    assert f"#{outstanding}" in n["body"] and f"#{open_}" in n["body"] and f"#{late}" not in n["body"]

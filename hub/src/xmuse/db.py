@@ -255,8 +255,8 @@ def init(path) -> sqlite3.Connection:
                 "insert into handoff_returns(message_id, member, result_id, returned_at)"
                 " select m.id, d.recipient, x.result_id, coalesce(x.returned_at, ?) from deliveries d"
                 " join messages m on m.id=d.message_id and m.kind='handoff'"
-                " left join dispatches x on x.message_id=m.id and x.member=d.recipient and x.returned_at is not null"
-                " where d.wake=1 and (x.id is not null or ((d.state not in ('queued', 'held', 'blocked')"
+                " left join dispatches x on x.message_id=m.id and x.member=d.recipient"
+                " where d.wake=1 and (x.returned_at is not null or (x.id is null and (d.state not in ('queued', 'held', 'blocked')"
                 " or d.read_at is not null or d.acked_at is not null) and exists (select 1 from messages r"
                 " where r.sender=d.recipient and r.kind='done' and coalesce(r.outcome, 'completed') != 'progress'"
                 " and r.id>m.id)))", (now(),))

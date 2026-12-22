@@ -119,6 +119,11 @@ class Hub:
         """Each agent's explicit model must exist before anything is delivered (dsh: about 10 s per model)."""
         errors = []
         for a in db.rows(self.db().execute("select * from agents order by id")):
+            if a["vendor"] == "t3" and not db.polled(a) and not a["removed"]:
+                instance, _, model = (a["model"] or "").partition("/")
+                if not instance or not model:
+                    mail.notice(self.db(), mail.dm_id(a["id"], config.HUMAN),
+                                f"{a['id']}: T3 模型配置无效，请改为 provider/model 后再派活。")
             check = getattr(self.engine.drivers[a["vendor"]], "precheck", None)
             err = check and not db.polled(a) and check(a, self.ws)  # polled agents never run in the background
             if err:
