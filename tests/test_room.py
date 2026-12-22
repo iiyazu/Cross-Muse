@@ -366,3 +366,38 @@ def test_promote_turns_a_message_into_a_decision(make):
     assert st == 200 and h.q("select scope from entries where id=?", int(out["entry"][1:]))[0]["scope"] == "role:reviewer"
     assert act(h, ot, act="promote", message_id=9999)[1]["error"] == "unknown_message"
     assert act(h, ot, act="promote", message_id="x")[0] == 400
+
+
+def test_room_view_lists_all_23_synthetic_approvals_with_exact_anchors(make):
+    """23 synthetic approvals (19 read + 4 other) all remain individually queryable in /v1/view
+    with preserved id/member/thread/message_id and without inferring missing anchors."""
+    h = make(OC)
+    ot = open_room(h)["operator_token"]
+    mid = h.send("#room", "@opencode-1 audit files")["id"]
+    with db.tx(h.conn()) as c:
+        for i in range(1, 20):
+            c.execute(
+                "insert into approvals(id, agent_id, vendor_session, action, resources, created_at, thread_id, message_id)"
+                " values(?, 'opencode-1', 'ses_1', 'read', ?, ?, '#room', ?)",
+                (f"req-read-{i:02d}", json.dumps([f"read file_{i}.py"]), 100.0 + i, mid),
+            )
+        for j in range(1, 4):
+            c.execute(
+                "insert into approvals(id, agent_id, vendor_session, action, resources, created_at, thread_id, message_id)"
+                " values(?, 'opencode-1', 'ses_1', 'shell', ?, ?, '#room', ?)",
+                (f"req-cmd-{j:02d}", json.dumps([f"pytest -k test_{j}"]), 200.0 + j, mid),
+            )
+        # 23rd item: missing anchor (thread_id & message_id NULL) -> must NOT be inferred.
+        c.execute(
+            "insert into approvals(id, agent_id, vendor_session, action, resources, created_at)"
+            " values('req-unanchored', 'opencode-1', 'ses_1', 'shell', '[\"git status\"]', 300.0)"
+        )
+    _, v = view(h, ot)
+    shell_aps = [a for a in v["approvals"] if a["kind"] == "shell"]
+    assert len(shell_aps) == 23
+    ids = [a["id"] for a in shell_aps]
+    assert len(set(ids)) == 23
+    anchored = [a for a in shell_aps if a["id"] != "req-unanchored"]
+    assert all(a["member"] == "opencode-1" and a["thread"] == "#room" and a["message_id"] == mid for a in anchored)
+    unanchored = next(a for a in shell_aps if a["id"] == "req-unanchored")
+    assert "thread" not in unanchored and "message_id" not in unanchored

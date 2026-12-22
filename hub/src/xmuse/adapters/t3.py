@@ -46,6 +46,81 @@ from .base import Presence, TurnEnd, TurnSpec, Usage
 log = logging.getLogger(__name__)
 
 TERMINAL_FRESH = ("Failed to load orchestration V2 thread", "Thread not found")
+_MISSING_PROJECT_MARKERS = ("diagnostic:missing_project", "no t3 project at", "missing t3 project", "t3 project add")
+_UNAUTH_MARKERS = (
+    "diagnostic:unauthenticated",
+    "diagnostic:provider_unavailable",
+    "unauthenticated",
+    "not authenticated",
+    "not logged in",
+    "authentication required",
+    "login required",
+    "sign in to",
+    "provider disabled",
+    "not installed",
+)
+_STALE_PROCESS_MARKERS = (
+    "diagnostic:stale_process",
+    "restart t3",
+    "重启 t3",
+    "updaterequiredmodels",
+    "requires provider version",
+    "compatibility advisory",
+)
+_UNSUPPORTED_MODEL_MARKERS = (
+    "diagnostic:unsupported_model",
+    "unsupported model",
+    "model not supported",
+    "model_not_found",
+    "unknown model",
+    "invalid model",
+    "model is not supported",
+    "a t3 member's model is",
+)
+_CODEX_VERSION_MARKERS = (
+    "old version",
+    "outdated",
+    "version mismatch",
+    "cli version",
+    "minversion",
+    "upgrade codex",
+    "update codex",
+    "unsupported version",
+    "codex binary",
+    "codex path",
+)
+
+
+def _config_rejection_message(spec: TurnSpec, raw_error: str) -> str | None:
+    """Classify an explicit T3 member configuration/provider rejection and attach actionable fix guidance.
+
+    Returns None for transient/unknown failures so only definitive configuration rejections pause the member.
+    """
+    msg = (raw_error or "").strip()
+    if not msg:
+        return None
+    low = msg.lower()
+    agent_id = spec.agent["id"]
+    model = str(spec.agent.get("model") or "")
+    instance = model.partition("/")[0]
+    is_codex = instance.lower().startswith("codex") or "codex" in low
+    codex_restart_hint = (
+        "如改过 Codex 路径或升级 CLI 后仍报旧版本，请重启 T3 服务（`xmuse new-session` 不会更换 T3 服务进程）；"
+        if is_codex else ""
+    )
+    if any(m in low for m in _MISSING_PROJECT_MARKERS):
+        return (f"{msg} — 修复：先运行 `t3 project add {spec.cwd}`（或在 T3 中添加该项目），"
+                f"完成后运行 `xmuse resume --agent {agent_id}` 重检。")
+    if any(m in low for m in _STALE_PROCESS_MARKERS) or (is_codex and any(m in low for m in _CODEX_VERSION_MARKERS)):
+        restart_note = codex_restart_hint or "请更新对应 CLI 并重启 T3 服务（`xmuse new-session` 不会更换 T3 服务进程）；"
+        return f"{msg} — 修复：{restart_note}完成后运行 `xmuse resume --agent {agent_id}` 重检。"
+    if any(m in low for m in _UNAUTH_MARKERS):
+        return (f"{msg} — 修复：请在 T3 中登录或启用实例 `{instance or 'provider'}`，"
+                f"完成后运行 `xmuse resume --agent {agent_id}` 重检。")
+    if any(m in low for m in _UNSUPPORTED_MODEL_MARKERS):
+        return (f"{msg} — 修复：请检查并调整成员模型 `{model}`，{codex_restart_hint}"
+                f"完成后运行 `xmuse resume --agent {agent_id}` 重检。")
+    return None
 # Antigravity gets a plugin's MCP tools only from the second prompt of each ACP process T3 starts (probe 2026-11-26),
 # so a new thread opens with this, and the wake goes in right behind it (queue_after_active) as the second prompt.
 # Its tokens are not counted in the turn's usage (the bridge reports the wake's run only).
@@ -404,7 +479,7 @@ class T3Headless:
                 req = self.request(spec)
                 res = self.bridge(req, req["timeoutSec"] + 60, st, spec.run_log, spec.turn_id, spec.agent["id"])
             except Exception as e:  # noqa: BLE001 - a bridge that cannot start still ends the turn
-                res = {"ok": False, "error": f"bridge failed: {e}"}
+                res = {"ok": False, "sent": False, "error": f"bridge failed: {e}"}
             thread = res.get("threadId") or (st.get("thread") if st.get("started") else None) or spec.session
             usage = usage_of(res, slug) if res.get("ok") else Usage(model=slug)
             native = res.get("nativeId")
@@ -421,20 +496,34 @@ class T3Headless:
             elif not res.get("ok"):
                 err = res.get("error") or "bridge failed"
                 fresh = not spec.invocation and spec.session is not None and any(s in err for s in TERMINAL_FRESH)
+                diag = None if fresh else _config_rejection_message(spec, err)
                 if res.get("sent") and not res.get("stopped") and not fresh:
                     # the launch or dispatch went out and the bridge could not stop it (e.g. its socket dropped):
                     # stop it over a fresh connection, or the run keeps working without a turn
                     target = res.get("threadId") or st.get("thread")
                     if target:
                         stopped = self.stop_thread(target).get("ok")
-                end = TurnEnd(spec.turn_id, "failed", None if fresh else thread, usage, err,
-                              requeue="fresh" if fresh else None)
+                # Only requeue="hold" when definitely NOT executed (sent is False) and not a native invocation.
+                if diag is not None and not res.get("sent") and not spec.invocation:
+                    end = TurnEnd(spec.turn_id, "failed", None if spec.session is None else thread, usage, diag,
+                                  requeue="hold")
+                else:
+                    end = TurnEnd(spec.turn_id, "failed", None if fresh else thread, usage, diag or err,
+                                  requeue="fresh" if fresh else None)
             elif res.get("status") == "succeeded":
                 end = TurnEnd(spec.turn_id, "succeeded", thread, usage, reply=reply)
             else:
-                detail = f": {res['runError']}" if res.get("runError") else ""
-                end = TurnEnd(spec.turn_id, res.get("status") or "failed", thread, usage,
-                              f"T3 run {res.get('runStatus')}{detail}", reply=reply)
+                raw_run_err = str(res.get("runError") or "")
+                diag = _config_rejection_message(spec, raw_run_err) if raw_run_err else None
+                zero_work = (not res.get("commands") and not res.get("fileChanges")
+                             and not (reply or "").strip())
+                if (diag is not None and res.get("status") == "failed" and zero_work and not spec.invocation):
+                    end = TurnEnd(spec.turn_id, "failed", None if spec.session is None else thread, usage, diag,
+                                  requeue="hold")
+                else:
+                    detail = f": {diag or raw_run_err}" if raw_run_err else ""
+                    end = TurnEnd(spec.turn_id, res.get("status") or "failed", thread, usage,
+                                  f"T3 run {res.get('runStatus')}{detail}", reply=reply)
             if isinstance(native, str) and native and end.session:
                 end.native_id = native
             if stopped:
@@ -485,7 +574,10 @@ class T3Driver:
         try:
             split_model(agent["model"])
         except ValueError as e:
-            return str(e)
+            # Never escalate a single member's broken model into a global Hub startup failure:
+            # the member will be diagnosed and paused individually on its first turn.
+            log.warning("t3 member %s has invalid model %r (will pause on first turn): %s",
+                        agent.get("id"), agent.get("model"), e)
         if t.get("runtime_mode") not in RUNTIME_MODES:
             return f"t3.runtime_mode must be one of {', '.join(RUNTIME_MODES)} (got {t.get('runtime_mode')!r})"
         raw_node = str(t.get("node") or "node")

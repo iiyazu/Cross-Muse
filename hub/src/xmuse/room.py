@@ -315,7 +315,7 @@ def alignment(conn, hidden: list | None = None) -> list[dict]:
 def approvals(conn, hidden: list | None = None) -> list[dict]:
     out = []
     for a in db.rows(conn.execute("select * from approvals where state='pending' and id not like 'share:%'"
-                                  " order by created_at")):
+                                  " order by created_at, id")):
         res = a["resources"] or ""
         try:  # resources: the JSON list OpenCode asked about (commands, paths)
             summary = " ; ".join(map(str, json.loads(res))) if res.startswith("[") else res
@@ -324,10 +324,11 @@ def approvals(conn, hidden: list | None = None) -> list[dict]:
         item = {"id": a["id"], "kind": "shell", "member": a["agent_id"],
                 "summary": f"{a['action'] or 'shell'}: {summary}"[:200], "detail": res, "risk": "normal",
                 "at": a["created_at"]}
-        if a.get("thread_id"):
+        if isinstance(a.get("thread_id"), str) and a["thread_id"].strip():
             item["thread"] = a["thread_id"]
-        if a.get("message_id") is not None:
-            item["message_id"] = a["message_id"]
+        mid = a.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+            item["message_id"] = mid
         out.append(item)
     for e in db.rows(conn.execute("select * from entries where status='proposed' order by id")):
         if e["scope"] in (hidden or ()):

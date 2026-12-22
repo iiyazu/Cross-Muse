@@ -52,9 +52,11 @@ for ev in step.get("events", []):
 if step.get("pause"):
     time.sleep(step["pause"])
 if step.get("wait_approved"):
-    marker = home / f"approved-{step['wait_approved']}"
+    wait_ids = step["wait_approved"]
+    if isinstance(wait_ids, str):
+        wait_ids = [wait_ids]
     deadline = time.time() + 10
-    while not marker.exists() and time.time() < deadline:
+    while not all((home / f"approved-{aid}").exists() for aid in wait_ids) and time.time() < deadline:
         time.sleep(0.05)
 for ev in step.get("after_events", []):
     print(json.dumps(ev), flush=True)
