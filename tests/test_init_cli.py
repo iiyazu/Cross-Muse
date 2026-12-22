@@ -238,3 +238,119 @@ def test_cli_end_to_end_with_a_fake_agent(ws):
     assert not (state / "hub.json").exists()
     assert "not running" in run(ws, "send", "claude-1", "x", check=False).stderr
     assert "no xmuse workspace" in run(ws.parent, "log", check=False).stderr
+
+
+def test_send_without_hub_or_lock_fails_immediately_with_start_hint(ws):
+    from xmuse import cli
+    state = xinit.init(ws)
+    t0 = cli.time.monotonic()
+    with pytest.raises(SystemExit) as e:
+        cli.send_call(state, {"to": "#room", "body": "hello"}, timeout=5.0, interval=0.05)
+    assert "xmuse hub start" in str(e.value)
+    assert cli.time.monotonic() - t0 < 1.0
+
+
+def test_send_waits_for_locked_hub_rereads_port_and_inserts_once(ws):
+    import threading
+    import time
+    from xmuse import cli, db, hublock
+    from xmuse.server import Hub
+
+    state = xinit.init(ws)
+    xinit.add_agent(state, "c1", "claude")
+    # Write a stale hub.json port and hold hub.lock to simulate a hub still starting up.
+    (state / "hub.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}), encoding="utf-8")
+    lock_file = hublock.acquire(state)
+    started_hub = []
+
+    def start_later():
+        time.sleep(0.25)
+        lock_file.close()
+        h = Hub(state, human_check=False)
+        h.start()
+        started_hub.append(h)
+
+    t = threading.Thread(target=start_later, daemon=True)
+    t.start()
+    try:
+        out = cli.send_call(state, {"to": "#room", "body": "first task"}, timeout=10.0, interval=0.05)
+        assert out["thread"] == "#room"
+        conn = db.connect(state / "hub.db")
+        try:
+            msgs = db.rows(conn.execute("select id, body, idem_key from messages where body='first task'"))
+            assert len(msgs) == 1
+            assert msgs[0]["idem_key"] and msgs[0]["idem_key"].startswith("cli:")
+        finally:
+            conn.close()
+    finally:
+        t.join(timeout=5)
+        for h in started_hub:
+            h.shutdown()
+
+
+def test_send_preserves_explicit_idem_and_deduplicates_retries(ws, monkeypatch):
+    from xmuse import cli, db
+    from xmuse.server import Hub
+
+    state = xinit.init(ws)
+    xinit.add_agent(state, "c1", "claude")
+    h = Hub(state, human_check=False)
+    h.start()
+    try:
+        r1 = cli.send_call(state, {"to": "#room", "body": "explicit key", "idem": "my-explicit-key"})
+        r2 = cli.send_call(state, {"to": "#room", "body": "explicit key", "idem": "my-explicit-key"})
+        assert r1["id"] == r2["id"]
+        conn = db.connect(state / "hub.db")
+        try:
+            rows = db.rows(conn.execute("select id, idem_key from messages where idem_key='my-explicit-key'"))
+            assert len(rows) == 1
+        finally:
+            conn.close()
+
+        # Simulate a business rejection (unknown recipient): must NOT retry.
+        attempts = []
+        orig_post = cli._post_admin_send
+
+        def spy_post(st, port, payload):
+            attempts.append(payload["idem"])
+            return orig_post(st, port, payload)
+
+        monkeypatch.setattr(cli, "_post_admin_send", spy_post)
+        with pytest.raises(SystemExit) as e:
+            cli.send_call(state, {"to": "ghost-member", "body": "nope"}, timeout=2.0, interval=0.05)
+        assert "unknown_recipient" in str(e.value)
+        assert len(attempts) == 1
+    finally:
+        h.shutdown()
+
+
+def test_send_reports_starter_exit_and_timeout_clearly(ws):
+    import threading
+    import time
+    from xmuse import cli, hublock
+
+    state = xinit.init(ws)
+    # 1. Starter holds lock then exits without writing hub.json -> clear starter-exited error.
+    lock_file = hublock.acquire(state)
+
+    def release_soon():
+        time.sleep(0.15)
+        lock_file.close()
+
+    t = threading.Thread(target=release_soon, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(SystemExit) as e_exit:
+            cli.send_call(state, {"to": "#room", "body": "hi"}, timeout=5.0, interval=0.05)
+        assert "exited while starting" in str(e_exit.value)
+    finally:
+        t.join(timeout=5)
+
+    # 2. Starter holds lock beyond timeout -> clear timeout error.
+    lock_file2 = hublock.acquire(state)
+    try:
+        with pytest.raises(SystemExit) as e_to:
+            cli.send_call(state, {"to": "#room", "body": "hi"}, timeout=0.2, interval=0.05)
+        assert "did not become ready" in str(e_to.value)
+    finally:
+        lock_file2.close()

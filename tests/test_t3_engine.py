@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from xmuse import evidence
 from xmuse.adapters import t3
 from xmuse.adapters.base import Usage
@@ -615,3 +617,211 @@ def test_bridge_timeout_keeps_native_id_without_marking_the_handoff_successful(m
     h.wait_quiet()
     assert calls(h)[1]["threadId"] == tid
     assert h.turns()[1]["state"] == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "label,err_msg,expected_hint",
+    [
+        ("missing_project", "no T3 project at /ws: run t3 project add /ws", "t3 project add"),
+        ("unauthenticated", "diagnostic:unauthenticated: provider codex is not logged in", "登录"),
+        ("unsupported_model", "diagnostic:unsupported_model: model gpt-bad is not supported", "模型"),
+        ("stale_codex", "diagnostic:stale_process: codex running 0.1.0 vs installed 0.2.0", "new-session"),
+    ],
+)
+def test_member_diagnostic_pauses_only_broken_member_requeues_and_resumes_once(
+    make, tmp_path, label, err_msg, expected_hint
+):
+    """Covers all 4 diagnostic failure classes, healthy peer unaffected, and single execution after resume."""
+    h = t3_make(make, tmp_path, agents=(("bad", "t3"), ("good", "t3")))
+    with h.conn() as c:
+        c.execute("update agents set model='codex/gpt-5.6' where id='bad'")
+    # Step 0: bad fails pre-launch (sent=False); Step 1: good succeeds; Step 2: bad succeeds after resume.
+    plan(
+        h,
+        {"result": {"ok": False, "sent": False, "stopped": False, "threadId": None, "error": err_msg}},
+        {"result": {"reply": "good done"}},
+        {"result": {"reply": "bad fixed"}},
+    )
+    h.send("bad", f"task for {label}")
+    h.wait(
+        lambda: h.q("select paused from agents where id='bad'")[0]["paused"] == 1
+        and len(h.q("select id from messages where kind='notice' and thread_id='dm:bad+human'")) > 0,
+        what=f"{label} paused with notice",
+    )
+    h.wait_quiet()
+    # Bad member is paused, its delivery is requeued with turn_id=NULL (not owed), notice carries fix hint.
+    assert h.q("select paused from agents where id='good'")[0]["paused"] == 0
+    d = h.q("select state, turn_id from deliveries where recipient='bad' order by id desc limit 1")[0]
+    assert (d["state"], d["turn_id"]) == ("queued", None)
+    notices = [n["body"] for n in h.q("select body from messages where kind='notice' and thread_id='dm:bad+human'")]
+    assert any(expected_hint in body and "xmuse resume --agent bad" in body for body in notices), (label, notices)
+    if label == "stale_codex":
+        assert any("重启 T3" in body and "new-session" in body for body in notices)
+
+    # Healthy peer still runs normally while bad is paused.
+    h.send("good", "normal work")
+    h.wait_quiet()
+    assert [t["state"] for t in h.q("select state from turns where agent_id='good'")] == ["succeeded"]
+
+    # Fix & resume bad -> retries queued task exactly once and succeeds.
+    h.admin("resume", agent="bad")
+    h.wait_quiet()
+    bad_turns = h.q("select state from turns where agent_id='bad' order by id")
+    assert [t["state"] for t in bad_turns] == ["failed", "succeeded"]
+    assert h.q("select state from deliveries where recipient='bad'") == [{"state": "done"}]
+
+
+def test_member_diagnostic_unknown_outcome_and_native_invocation_never_replay(make, tmp_path):
+    """Unknown outcome (sent=True), already-executed failure (commands>0), and native invocations must NOT requeue."""
+    h = t3_make(make, tmp_path)
+    # 1. sent=True socket drop on config-like error: outcome unknown -> failed, NOT paused/requeued.
+    # 2. runStatus=failed with commands=1 (already executed): failed, NOT paused/requeued.
+    # 3. unconfirmed first attempt succeeds directly.
+    plan(
+        h,
+        {"result": {"ok": False, "sent": True, "stopped": True, "error": "diagnostic:unauthenticated: dropped"}},
+        {"result": {"status": "failed", "runStatus": "failed", "runError": "unsupported model",
+                    "commands": 1, "fileChanges": 0, "reply": None}},
+        {"result": {"reply": "first attempt worked"}},
+    )
+    h.send("c1", "unknown outcome")
+    h.wait_quiet()
+    assert h.q("select paused from agents where id='c1'")[0]["paused"] == 0
+    assert h.q("select state from deliveries where recipient='c1' order by id")[-1]["state"] == "failed"
+
+    h.send("c1", "already ran command")
+    h.wait_quiet()
+    assert h.q("select paused from agents where id='c1'")[0]["paused"] == 0
+    assert h.q("select state from deliveries where recipient='c1' order by id")[-1]["state"] == "failed"
+
+    h.send("c1", "unconfirmed works")
+    h.wait_quiet()
+    assert h.turns()[-1]["state"] == "succeeded"
+
+    # 4. Native invocation with pre-launch config rejection must NEVER requeue/replay.
+    uid = t3.room_uid(h.state)
+    tid = h.q("select vendor_session from sessions where agent_id='c1' and state='current'")[0]["vendor_session"]
+    with h.conn() as c:
+        c.execute("update sessions set native_id='nat-1' where agent_id='c1' and state='current'")
+    plan(
+        h,
+        {"result": {"ok": False, "sent": False, "stopped": False,
+                    "error": "diagnostic:unauthenticated: provider c1 is not logged in"}},
+    )
+    from xmuse import mail
+    sessions = mail.t3_sessions(h.conn(), h.ws)
+    binding = next(s for s in sessions if s["agentId"] == "c1")
+    out = mail.send(
+        h.conn(), h.hub.cfg, "human", "c1", "@c1 · /guide", mentions=["c1"],
+        invocation={"binding": binding, "text": "/guide", "kind": "command", "name": "guide",
+                    "agentId": "c1", "xmuseThreadId": "dm:c1+human"},
+    )
+    h.hub.engine.kick()
+    h.wait_quiet()
+    assert h.q("select state from deliveries where message_id=?", out["id"]) == [{"state": "failed"}]
+    assert h.q("select paused from agents where id='c1'")[0]["paused"] == 0
+    assert tid
+
+
+def test_single_bad_member_model_does_not_block_hub_precheck(make, tmp_path):
+    """Single broken member model must not escalate into a global Hub precheck failure."""
+    import http.server
+    import threading
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    srv.handle_error = lambda *a, **k: None
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        tok = tmp_path / "tok"
+        tok.write_text("x\n")
+        h = make(
+            [("good", "t3")],
+            t3={"bridge": str(FAKE), "node": sys.executable, "token_file": str(tok),
+                "port": port, "tools": "project"},
+        )
+        h.add_raw("bad", "t3", {"model": "broken-no-slash"})
+        assert h.hub.precheck() == []
+        # When woken, only `bad` pauses with fix guidance; `good` works normally.
+        plan(h, {"result": {"reply": "good ok"}})
+        h.send("bad", "hi bad")
+        h.wait(
+            lambda: h.q("select paused from agents where id='bad'")[0]["paused"] == 1
+            and len(h.q("select id from messages where kind='notice' and thread_id='dm:bad+human'")) > 0,
+            what="bad paused with notice",
+        )
+        h.wait_quiet()
+        assert h.q("select paused from agents where id='good'")[0]["paused"] == 0
+        h.send("good", "hi good")
+        h.wait_quiet()
+        assert h.q("select state from turns where agent_id='good'") == [{"state": "succeeded"}]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_concurrent_approvals_group_notices_re_notify_after_clear_and_isolate_members(make, tmp_path):
+    """5 concurrent approvals in one group emit 1 notice; clearing all 5 and sending a 6th re-notifies;
+    a second member on the same triggering message notifies independently; all 23 synthetic approvals stay queryable."""
+    h = t3_make(make, tmp_path, agents=(("a1", "t3"), ("a2", "t3")))
+    five = [f"req-g-{i}" for i in range(1, 6)]
+    plan(
+        h,
+        {
+            "events": [
+                {"event": "run_started", "threadId": "xmuse-a1-t1", "runId": "r1"},
+                *[{
+                    "event": "approval_request", "threadId": "xmuse-a1-t1", "requestId": rid,
+                    "kind": "command_execution", "prompt": f"cat file_{i}.txt", "reason": "read",
+                } for i, rid in enumerate(five, 1)],
+            ],
+            "wait_approved": five,
+            "after_events": [
+                {"event": "approval_request", "threadId": "xmuse-a1-t1", "requestId": "req-g-6",
+                 "kind": "command_execution", "prompt": "cat file_6.txt", "reason": "read"},
+            ],
+        },
+        {
+            "events": [
+                {"event": "run_started", "threadId": "xmuse-a2-t2", "runId": "r2"},
+                {"event": "approval_request", "threadId": "xmuse-a2-t2", "requestId": "req-a2-1",
+                 "kind": "command_execution", "prompt": "cat file_1.txt", "reason": "read"},
+            ],
+            "wait_approved": "req-a2-1",
+        },
+    )
+    h.send("#room", "@a1 @a2 inspect files", mentions=["a1", "a2"])
+    h.wait(lambda: len(h.q("select id from approvals where agent_id='a1' and state='pending'")) == 5,
+           what="5 concurrent a1 approvals")
+    h.wait(lambda: len(h.q("select id from approvals where agent_id='a2' and state='pending'")) == 1,
+           what="a2 approval")
+    # Same (a1, #room, msg) group: 5 rows stored, ONLY 1 notice emitted!
+    a1_notices = h.q("select body from messages where kind='notice' and thread_id='dm:a1+human'"
+                     " and body like '%asks permission%'")
+    assert len(a1_notices) == 1
+    # Different member on the same triggering message: notified independently!
+    a2_notices = h.q("select body from messages where kind='notice' and thread_id='dm:a2+human'"
+                     " and body like '%asks permission%'")
+    assert len(a2_notices) == 1
+
+    # Approve all 5 of a1's pending approvals (clears group to 0), then wait for req-g-6 -> re-notifies!
+    for rid in five:
+        assert h.hub.admin_approve({"id": rid, "decision": "once"}) == {"ok": True}
+    assert h.hub.admin_approve({"id": "req-a2-1", "decision": "once"}) == {"ok": True}
+    h.wait(lambda: h.q("select 1 from approvals where id='req-g-6' and state='pending'"), what="6th approval")
+    h.wait(lambda: len(h.q("select id from messages where kind='notice' and thread_id='dm:a1+human'"
+                           " and body like '%asks permission%'")) == 2, what="re-notified after clear")
+    assert h.hub.admin_approve({"id": "req-g-6", "decision": "once"}) == {"ok": True}
+    h.wait_quiet()
+
+    # Unanchored approvals (missing thread_id / message_id) always notify independently.
+    h.hub.engine.approval("a1", "detached-sess", {"id": "req-unanchored-1", "action": "shell",
+                                                  "resources": ["ls"], "current_run": False})
+    h.hub.engine.approval("a1", "detached-sess", {"id": "req-unanchored-2", "action": "shell",
+                                                  "resources": ["pwd"], "current_run": False})
+    h.wait(lambda: len(h.q("select id from approvals where id like 'req-unanchored-%'")) == 2,
+           what="unanchored approvals")
+    unanchored_notices = h.q("select body from messages where kind='notice' and thread_id='dm:a1+human'"
+                             " and body like '%req-unanchored-%'")
+    assert len(unanchored_notices) == 2

@@ -599,12 +599,21 @@ class Engine:
                              str(db.workdir(row, self.ws))) \
             if row["vendor"] == "opencode" and drv is not None else None
         turn_id, thread_id, message_id = self._approval_source(conn, agent_id, session, req, ancestors)
+        has_group = bool(thread_id) and message_id is not None
         with db.tx(conn):
+            had_pending_in_group = (
+                has_group and conn.execute(
+                    "select 1 from approvals where state='pending' and id not like 'share:%'"
+                    " and agent_id=? and thread_id=? and message_id=? and id!=? limit 1",
+                    (agent_id, thread_id, message_id, req["id"]),
+                ).fetchone() is not None
+            )
             cur = conn.execute("insert or ignore into approvals(id, agent_id, vendor_session, action, resources,"
                                " created_at, turn_id, thread_id, message_id) values(?,?,?,?,?,?,?,?,?)",
                                (req["id"], agent_id, session, req.get("action"),
                                 json.dumps(req.get("resources")), db.now(), turn_id, thread_id, message_id))
-            if cur.rowcount == 0:
+            inserted = cur.rowcount > 0
+            if not inserted:
                 log.warning("approval %s already registered; keeping the existing row", req["id"])
         if self.shell_policy == "open-experiment" and req.get("action") == "shell" and \
                 any(isinstance(c, str) and names_runner(c) for c in req.get("resources") or []):
@@ -621,6 +630,12 @@ class Engine:
                 return
             except Exception:
                 log.exception("auto-approve failed; asking the human")
+        if not inserted:
+            return
+        if has_group and had_pending_in_group:
+            # Same (member, thread, triggering message) group already has pending approvals:
+            # keep every row in `approvals` for per-ID approval & card updates, without repeating DM notices.
+            return
         via_t3 = " (or approve directly in the T3 client)" if row["vendor"] == "t3" else ""
         mail.notice(conn, mail.dm_id(agent_id or "unknown", HUMAN),
                     f"{agent_id} asks permission: {req.get('action')} {req.get('resources')} — the user decides: "
@@ -635,8 +650,16 @@ class Engine:
         with db.tx(conn):
             conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=? and state='pending'",
                          (decision or "external", db.now(), request_id))
+            remaining = []
+            if a.get("thread_id") and a.get("message_id") is not None:
+                remaining = [r[0] for r in conn.execute(
+                    "select id from approvals where state='pending' and id not like 'share:%'"
+                    " and agent_id=? and thread_id=? and message_id=? order by created_at, id",
+                    (a["agent_id"], a["thread_id"], a["message_id"]),
+                ).fetchall()]
+        extra = f" (still pending for this task: {', '.join(remaining)})" if remaining else ""
         mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", HUMAN),
-                    f"approval {a['id']} ({a['action']} {a['resources']}): {decision or 'resolved'} in vendor UI")
+                    f"approval {a['id']} ({a['action']} {a['resources']}): {decision or 'resolved'} in vendor UI{extra}")
 
     # ---- cancel, sweep, recovery ---------------------------------------------------
     def stop(self, agent: str | None = None, thread: str | None = None) -> dict:
