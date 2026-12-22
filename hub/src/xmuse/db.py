@@ -244,6 +244,22 @@ def init(path) -> sqlite3.Connection:
                          " select token_digest, member_id, client, created_at from operators")
             conn.execute("drop table operators")
             conn.execute("alter table operators_new rename to operators")
+    # Handed-back handoffs, whoever sent them (dispatch.hand_back). A new table starts from the older rule, by which any
+    # final done closed every earlier handoff: those get a row without a result, so an upgrade reminds nobody of them.
+    if conn.execute("select 1 from sqlite_master where type='table' and name='handoff_returns'").fetchone() is None:
+        with tx(conn):
+            conn.execute("create table handoff_returns("
+                         "message_id integer not null, member text not null, result_id integer, returned_at real not null,"
+                         " primary key(message_id, member))")
+            conn.execute(
+                "insert into handoff_returns(message_id, member, result_id, returned_at)"
+                " select m.id, d.recipient, x.result_id, coalesce(x.returned_at, ?) from deliveries d"
+                " join messages m on m.id=d.message_id and m.kind='handoff'"
+                " left join dispatches x on x.message_id=m.id and x.member=d.recipient and x.returned_at is not null"
+                " where d.wake=1 and (x.id is not null or ((d.state not in ('queued', 'held', 'blocked')"
+                " or d.read_at is not null or d.acked_at is not null) and exists (select 1 from messages r"
+                " where r.sender=d.recipient and r.kind='done' and coalesce(r.outcome, 'completed') != 'progress'"
+                " and r.id>m.id)))", (now(),))
     # room binding: at most one current session per (agent, thread). Room-less (null) rows stay
     # exempt (nulls are distinct): pre-binding hubs keep working untouched.
     if {"agent_id", "thread_id", "state"} <= {r[1] for r in conn.execute("pragma table_info(sessions)")}:

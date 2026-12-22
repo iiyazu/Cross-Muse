@@ -1,12 +1,13 @@
 """Host dispatch and outcome labels (contract XMUSE2-VIEW-API §8.4; design XMUSE2-TOPO T0).
 
-The host (room.host) takes the user's unaddressed words, hands work out with kind=handoff and checks what comes back;
-everyone else does the work. A host wake is the expensive thing, so members' results are labelled and the host is
-woken by label:
+The host (room.host) takes what the user mentions it for, hands work out with kind=handoff and checks what comes back;
+everyone else does the work. A group message that names nobody is only delivered. A host wake is the expensive thing,
+so members' results are labelled and the host is woken by label:
   - needs_alignment, blocked, a question: at once;
   - progress: never (a passive delivery);
   - completed: once per batch. The batch is the host's handoffs still out; it is released when all are back, or
-    host_batch_max_s after its first held result, or with any other wake of the host, or by the act wake_host.
+    host_batch_max_s after its first held result, or by the act wake_host; another wake of the host takes along the
+    held results of the same thread.
     A handoff sent with notify="now" releases it as soon as that task comes back.
 
 A held result has no delivery to the host at all, only a dispatch_holds row: nothing that wakes, counts or lists
@@ -15,23 +16,25 @@ writes the ordinary wake delivery, which then runs the usual paths (chain caps i
 inside every send and done, on every engine kick (so also on the periodic sweep) and on wake_host.
 
 Which handoff a result answers: dispatches rows (one per handoff assignee) are opened when the host sends a handoff.
-A member's done returns the open ones whose handoff it has already seen (delivered into a hub turn, read with
-xmuse_inbox, acked, or pushed by the relay); if it has seen none, the oldest open one that is not blocked.
+A member's done returns the handoffs it names in `answers`, or the only one its turn was woken with (`answering`).
+handoff_returns keeps that for every handoff, the host's or a peer's; stall.py reminds of those without a row.
 """
-from . import db
+from . import db, evidence
 from .config import DEFAULTS, HUMAN, VIA_CLI
 from .tools import DECLARE, ToolError
 
 OUTCOMES = ("completed", "needs_alignment", "blocked", "progress")
 NOW = ("needs_alignment", "blocked")
 
-HOST_DUTY = ("You host this room: whatever the user says without naming anyone comes to you. Your job: analyse it, "
-             "split it into tasks, hand each task to the best-suited member with xmuse_send kind=handoff (add "
-             "notify=\"now\" when you need that result before anything else), then check what they return. Do not "
-             "write code yourself unless the user names you for it. Results reach you batched: completed ones once "
+HOST_DUTY = ("You host this room: the user mentions you when something has to get done; a group message that names "
+             "nobody is only delivered and wakes no one. Your job: analyse the task and by default hand all of it to "
+             "the one best-suited member, who sees it through; split it only into parts that can each be checked on "
+             "their own. Hand work out with xmuse_send kind=handoff (add notify=\"now\" when you need that result "
+             "before anything else), then check what they return. Do not write code yourself unless the user asks you "
+             "to. Results reach you batched: completed ones once "
              "everything you handed out is back (or after a time limit); needs_alignment, blocked and questions at once.")
-HOST_LINE = ("[xmuse] You host this room: analyse, split, hand off (kind=handoff), verify; write code only when the user "
-             "names you for it.")
+HOST_LINE = ("[xmuse] You host this room: analyse, hand the task to one member (kind=handoff; split only what can be "
+             "checked separately), verify; write code only when the user asks you to.")
 
 
 def host(conn) -> str | None:
@@ -97,12 +100,16 @@ def _wake(conn, cfg: dict | None, mid: int, h: str) -> None:
                  " updated_at=excluded.updated_at", (mid, h, "queued" if st == "open" else "held", db.now()))
 
 
-def release(conn, cfg: dict | None, h: str, why: str) -> int:
-    """Held results become the host's ordinary wake deliveries (a stopped chain's stay out). Caller's transaction."""
+def release(conn, cfg: dict | None, h: str, why: str, topics: set | None = None) -> int:
+    """Held results (of these `topics`, default all) become the host's ordinary wake deliveries (a stopped chain's stay
+    out). Caller's transaction."""
     n = 0
-    for mid, chain in conn.execute("select d.message_id, c.state from dispatch_holds d join messages m on"
-                                   " m.id=d.message_id join chains c on c.id=m.chain_id where d.host=?"
-                                   " and d.released_at is null order by d.message_id", (h,)).fetchall():
+    for m in db.rows(conn.execute("select m.*, c.state chain from dispatch_holds d join messages m on"
+                                  " m.id=d.message_id join chains c on c.id=m.chain_id where d.host=?"
+                                  " and d.released_at is null order by d.message_id", (h,))):
+        mid, chain = m["id"], m["chain"]
+        if topics is not None and _topic(conn, h, m) not in topics:
+            continue
         if chain != "stopped":
             _wake(conn, cfg, mid, h)
             n += 1
@@ -111,44 +118,41 @@ def release(conn, cfg: dict | None, h: str, why: str) -> int:
     return n
 
 
+def _topic(conn, h: str, m: dict) -> str:
+    """The thread in which the host takes message `m`: its own. A done made outside a hub turn is filed in the member's
+    DM with the user, so it goes where the host's handoff it answers came from."""
+    r = m["kind"] == "done" and m["turn_id"] is None and conn.execute(
+        "select c.thread_id from handoff_returns r join messages q on q.id=r.message_id join chains c on c.id=q.chain_id"
+        " where r.result_id=? and q.sender=? order by q.id limit 1", (m["id"], h)).fetchone()
+    return r[0] if r else m["thread_id"]
+
+
 def batch_thread(conn, host: str, pending: list[dict]) -> dict[int, str]:
-    """Where a released batch of host results is answered (room binding: one batch, one turn, one session).
-
-    Maps each pending message that came out of a released batch to one thread: the host's group thread when it is
-    in one (the room), else the thread of the batch's first result. Other pending messages keep their own thread,
-    so {} when no pending message belongs to a released batch."""
-    ids = {p["id"] for p in pending}
-    released = [r[0] for r in conn.execute(
-        "select message_id from dispatch_holds where host=? and released_at is not null order by message_id",
-        (host,)).fetchall() if r[0] in ids]
-    if not released:
-        return {}
-    # the host's own work comes back as wakes from its assignees (a question, a block) in the same admission: same thread
-    assignees = {r[0] for r in conn.execute(
-        "select d.member from dispatches d join messages hm on hm.id=d.message_id where hm.sender=?", (host,))}
-    batch = sorted(released + [p["id"] for p in pending if p["sender"] in assignees])
-    group = conn.execute(
-        "select t.id from threads t join thread_members m on m.thread_id=t.id"
-        " where m.member=? and t.kind!='dm' order by t.id desc limit 1", (host,)).fetchone()
-    target = group[0] if group else next(p["thread_id"] for p in pending if p["id"] == batch[0])
-    return {mid: target for mid in batch}
+    """Pending messages the host answers in another thread than they were posted to (room binding: one turn, one
+    session, one thread); the others keep their own. Results of one topic share a turn, topics are never merged."""
+    return {p["id"]: t for p in pending if (t := _topic(conn, host, p)) != p["thread_id"]}
 
 
-def settle(conn, cfg: dict | None, h: str, force: str | None = None, woke: bool = False) -> int:
-    """Release the host's held results when their batch is due. `woke`: the host wakes now anyway, so they go along.
+def settle(conn, cfg: dict | None, h: str, force: str | None = None, woke: set | None = None) -> int:
+    """Release the host's held results when their batch is due. `woke`: the threads the host wakes in now anyway; the
+    results of those topics go along (a polled host has one session for everything, so all of them do).
     Caller's transaction."""
     first = conn.execute("select min(created_at) from dispatch_holds where host=? and released_at is null",
                          (h,)).fetchone()[0]
     if first is None:
         return 0
-    why = force or ("with_wake" if woke else "batch" if not waiting(conn, h) else
-                    "timeout" if db.now() >= first + _max_s(cfg) else None)
-    return release(conn, cfg, h, why) if why else 0
+    why = force or ("batch" if not waiting(conn, h) else "timeout" if db.now() >= first + _max_s(cfg) else None)
+    if why:
+        return release(conn, cfg, h, why)
+    if not woke:
+        return 0
+    a = db.row(conn.execute("select * from agents where id=?", (h,)))
+    return release(conn, cfg, h, "with_wake", None if a and db.polled(a) else woke)
 
 
 def tick(conn, cfg: dict) -> int:
     """Engine kick (every send, turn end and sweep): due batches go out, so a held result is never stuck. A hub-run
-    host about to be admitted for something else takes its held results along."""
+    host about to be admitted for something else takes the held results of that thread along."""
     hosts = [r[0] for r in conn.execute("select distinct host from dispatch_holds where released_at is null")]
     if not hosts:
         return 0
@@ -156,9 +160,10 @@ def tick(conn, cfg: dict) -> int:
     with db.tx(conn):
         for h in hosts:
             a = db.row(conn.execute("select * from agents where id=?", (h,)))
-            woke = bool(a and not db.polled(a) and conn.execute(
-                "select 1 from deliveries where recipient=? and wake=1 and state='queued' and read_at is null"
-                " and acked_at is null", (h,)).fetchone())
+            woke = {_topic(conn, h, m) for m in db.rows(conn.execute(
+                "select m.* from deliveries d join messages m on m.id=d.message_id where d.recipient=? and d.wake=1"
+                " and d.state='queued' and d.read_at is null and d.acked_at is null", (h,)))} \
+                if a and not db.polled(a) else None
             n += settle(conn, cfg, h, woke=woke)
     return n
 
@@ -195,7 +200,8 @@ def on_send(conn, cfg: dict, mid: int, sender: str, kind: str, wake: set, eids: 
         hold(conn, mid, h)
         settle(conn, cfg, h)
         return {h}
-    settle(conn, cfg, h, woke=True)  # a question, the user's words, ...: the host wakes, held results go along
+    # a question, the user's words, ...: the host wakes, held results of that thread go along
+    settle(conn, cfg, h, woke={conn.execute("select thread_id from messages where id=?", (mid,)).fetchone()[0]})
     return set()
 
 
@@ -203,10 +209,9 @@ def upgrade(outcome: str, declares: list | None, member: str, evidence_status: s
             evidence_problems: list | None = None) -> tuple[str, str | None]:
     """The hub's check on a member's label (§8.4). Returns (outcome, reason); reason is None when unchanged.
     evidence_status/_problems come from the evidence check (§8.5); None until it exists."""
-    if outcome in ("completed", "needs_alignment") and evidence_status == "unverified" and not any(
-            "transcript unavailable" in str(p) for p in evidence_problems or []):
-        return "blocked", "evidence not verified" + (f": {'; '.join(map(str, evidence_problems))}"
-                                                     if evidence_problems else "")
+    if outcome in ("completed", "needs_alignment") and evidence_status == "unverified" and (
+            wrong := evidence.contradicted(evidence_problems)):
+        return "blocked", f"evidence not verified: {'; '.join(map(str, wrong))}"
     if outcome == "completed":
         wide = [d for d in declares or [] if d.get("kind") in DECLARE
                 and (d.get("supersedes") or d.get("scope") not in (f"member:{member}", f"agent:{member}"))]
@@ -217,24 +222,102 @@ def upgrade(outcome: str, declares: list | None, member: str, evidence_status: s
     return outcome, None
 
 
-def _answered(conn, h: str, member: str) -> list[dict]:
-    """The host's open handoffs this member's result answers (see the module docstring)."""
-    mine = [d for d in waiting(conn, h) if d["member"] == member]
-    seen, rest = [], []
-    for d in mine:
-        v = db.row(conn.execute("select * from deliveries where message_id=? and recipient=?", (d["message_id"], member)))
-        if v and (v["read_at"] or v["acked_at"] or v["delivered_at"] or v["state"] in ("admitted", "done", "failed",
-                                                                                       "delivered")):
-            seen.append(d)
-        elif not v or v["state"] != "blocked":
-            rest.append(d)
-    return seen or rest[:1]
+# ---- handing back ---------------------------------------------------------------------------------------------------
+
+def _handoffs(conn, member: str, where: str, *args) -> list[dict]:
+    """Handoffs that woke `member` for itself: assigned to it, or carrying no assignment at all (one sent by the hub);
+    not a group handoff it merely received. `live`: its assignment is still active. `result_id`: the done that handed it
+    back; `closed` also covers those the upgrade counted as handed back (db.init)."""
+    ref = "e.kind='assignment' and e.refs='[' || m.id || ']'"
+    return db.rows(conn.execute(
+        "select m.*, d.id did, r.result_id, r.message_id is not null closed,"
+        f" (not exists (select 1 from entries e where {ref})"
+        f"  or exists (select 1 from entries e where {ref} and e.assignee=d.recipient and e.status='active')) live"
+        " from deliveries d join messages m on m.id=d.message_id"
+        " left join handoff_returns r on r.message_id=m.id and r.member=d.recipient"
+        " where m.kind='handoff' and m.retracted_at is null and d.recipient=? and d.wake=1"
+        f" and (not exists (select 1 from entries e where {ref})"
+        f"  or exists (select 1 from entries e where {ref} and e.assignee=d.recipient))"
+        f" and ({where}) order by m.id", (member, *args)))
+
+
+# reached the member: admitted into one of its turns, or read, acked or relayed outside one
+_RECEIVED = ("(d.turn_id is not null or (d.state not in ('blocked', 'canceled')"
+             " and coalesce(d.read_at, d.acked_at, d.delivered_at) is not null))")
+
+
+def owed(conn, member: str) -> list[dict]:
+    """Handoffs the member took on and has not handed back. Taken on: admitted into a turn (one that went back to the
+    queue has no turn_id), or settled without a wake of its own because the member handled it in another turn."""
+    return [m for m in _handoffs(conn, member, "r.message_id is null and (d.turn_id is not null or d.state='done')")
+            if m["live"]]
+
+
+def answering(conn, member: str, turn: dict | None, answers: list | None, final: bool) -> list[int]:
+    """The handoffs a done hands back: `answers`, checked as a whole, or without it the only one this turn was woken
+    with. Raises before anything is recorded. An interim report (not `final`) hands nothing back and may be about any."""
+    a = db.row(conn.execute("select * from agents where id=?", (member,)))
+    if turn is None or (a and db.polled(a)):  # no hub turn to go by: whatever has reached the member
+        open_ = [m for m in _handoffs(conn, member, f"r.result_id is null and {_RECEIVED}") if m["live"] and (
+            not m["closed"] or conn.execute("select 1 from dispatches where message_id=? and member=? and returned_at"
+                                            " is null", (m["id"], member)).fetchone())]
+    else:
+        open_ = [m for m in _handoffs(conn, member, "r.result_id is null and d.turn_id=?", turn["id"]) if m["live"]]
+    listed = ", ".join(f"#{m['id']} from {m['sender']} ({' '.join(m['body'].split())[:60]})" for m in open_)
+    if answers is None:
+        if final and len(open_) > 1:
+            raise ToolError("invalid_arguments", (
+                f"not recorded, you have several open handoffs: {listed}. Call xmuse_done again with answers = the ids "
+                f"of all those this result finishes, e.g. answers=[{open_[0]['id']}]; the others stay open."))
+        return [m["id"] for m in open_]
+    if not isinstance(answers, list) or not answers or any(type(i) is not int or i < 1 for i in answers) \
+            or len(set(answers)) != len(answers):
+        raise ToolError("invalid_arguments", "not recorded, answers must be a non-empty list of distinct handoff message "
+                                             "ids (positive integers), or left out")
+    got = {m["id"]: m for m in _handoffs(conn, member, f"{_RECEIVED} and m.id in ({','.join('?' * len(answers))})",
+                                         *answers)}
+    here = {_topic(conn, member, m) for m in db.rows(conn.execute(
+        "select m.* from deliveries d join messages m on m.id=d.message_id where d.turn_id=? and d.recipient=?",
+        (turn["id"], member)))} if turn else set()
+    here = here or {m["thread_id"] for m in list(got.values())[:1]}
+    bad = [f"#{i} is not a handoff you received" if i not in got else
+           f"#{i} was already handed back by #{got[i]['result_id']}" if got[i]["result_id"] else
+           f"#{i} belongs to another thread ({got[i]['thread_id']})"
+           for i in answers if i not in got or got[i]["result_id"] or got[i]["thread_id"] not in here]
+    if bad:
+        raise ToolError("invalid_arguments", (
+            f"not recorded, answers: {'; '.join(bad)}. Call xmuse_done again with only handoffs that are open here"
+            + (f": {listed}." if listed else ", or without answers.")))
+    return answers
+
+
+def hand_back(conn, member: str, ids: list[int], mid: int) -> None:
+    """The done `mid` returns these handoffs, whatever its outcome label. One that was read early and is still queued
+    needs no wake any more."""
+    now = db.now()
+    for i in ids:
+        conn.execute("insert or replace into handoff_returns(message_id, member, result_id, returned_at)"
+                     " values(?,?,?,?)", (i, member, mid, now))
+        conn.execute("update dispatches set returned_at=?, result_id=? where message_id=? and member=? and returned_at"
+                     " is null", (now, mid, i, member))
+        conn.execute("update deliveries set acked_at=coalesce(acked_at, ?) where message_id=? and recipient=?"
+                     " and state in ('queued', 'held')", (now, i, member))
+
+
+def keep_queued(conn, member: str) -> None:
+    """A queued handoff the member read in passing (xmuse_inbox) and did not answer with its done still wakes it:
+    engine admission takes read mail as handled once the member has posted in the thread, which the done does."""
+    ids = [m["did"] for m in _handoffs(conn, member, "r.message_id is null and d.state='queued' and d.read_at is not"
+                                                     " null and d.acked_at is null") if m["live"]]
+    conn.executemany("update deliveries set read_at=null where id=?", [(i,) for i in ids])
 
 
 def on_done(conn, cfg: dict | None, mid: int, member: str, nxt: str, outcome: str | None, declares: list | None,
-            evidence_status: str | None = None, evidence_problems: list | None = None) -> dict:
-    """Label the done, then route it to the host if it is a result for the host (next is the host, or it answers one
-    of the host's handoffs). Returns the fields for xmuse_done's reply."""
+            evidence_status: str | None = None, evidence_problems: list | None = None,
+            answers: list | tuple = ()) -> dict:
+    """Label the done, hand back the handoffs it `answers` (progress keeps them open), then route it to the host if it is
+    a result for the host (next is the host, or it answers one of the host's handoffs). Returns the fields for
+    xmuse_done's reply."""
     given = outcome or "completed"
     if given not in OUTCOMES:
         raise ToolError("invalid_arguments", f"outcome must be one of: {', '.join(OUTCOMES)}; got {outcome!r}")
@@ -244,20 +327,19 @@ def on_done(conn, cfg: dict | None, mid: int, member: str, nxt: str, outcome: st
     out = {"outcome": final, "outcome_by": "hub", "outcome_reason": reason} if reason else \
         {"outcome": final} if outcome else {}  # a done that left the default alone gets the reply it always got
     h = host(conn)
-    if not h or h == member:
-        return out
-    answers = _answered(conn, h, member)
-    if nxt != h and not answers:
+    hosted = db.rows(conn.execute(
+        "select * from dispatches where host=? and member=? and returned_at is null and message_id in"
+        f" ({','.join('?' * len(answers))})", (h, member, *answers)))
+    if final != "progress":
+        hand_back(conn, member, answers, mid)
+    if not h or h == member or (nxt != h and not hosted):
         return out  # not a result for the host
-    if final != "progress" and answers:
-        conn.execute(f"update dispatches set returned_at=?, result_id=? where id in ({','.join('?' * len(answers))})",
-                     (db.now(), mid, *[d["id"] for d in answers]))
     if final == "progress":
         conn.execute("insert or ignore into deliveries(message_id, recipient, wake, state, updated_at)"
                      " values(?,?,0,'passive',?)", (mid, h, db.now()))
-    elif final in NOW or any(d["notify"] == "now" for d in answers):
+    elif final in NOW or any(d["notify"] == "now" for d in hosted):
         _wake(conn, cfg, mid, h)
-        settle(conn, cfg, h, force="with_wake")
+        settle(conn, cfg, h, woke={_topic(conn, h, db.row(conn.execute("select * from messages where id=?", (mid,))))})
     else:
         _limits(conn, cfg, mid)
         hold(conn, mid, h)

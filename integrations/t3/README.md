@@ -69,7 +69,7 @@ alignment watermark for the next wake, including after a Hub restart.
 
 Open **xmuse 房间** in the sidebar, choose a room, then select its conversation tab.
 Use the main editor for normal messages. Type `@` to choose who wakes. An unaddressed
-group message wakes everyone. **成员与详情** opens member controls and version details.
+group message is delivered without waking anyone. **成员与详情** opens member controls and version details.
 Room-wide approvals appear inline above the editor with the existing confirmation flow.
 
 For a Codex Skill or an Antigravity command, first establish the member's native session

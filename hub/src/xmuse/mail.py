@@ -406,15 +406,18 @@ def whoami(conn, agent_id: str, workspace: str) -> dict:
 DONE_NOTE = "Recorded. Your exit check is done: do not call xmuse_done again this turn; end now."
 RELABEL_NOTE = (" The hub relabelled the outcome so the user or host reviews it; that is not an error and needs nothing"
                 " more from you.")
-UNCHECKED_NOTE = " Your evidence could not be checked here (no readable log for your vendor); that is not an error."
+UNCHECKED_NOTE = " Your evidence could not be checked here (no readable log or result); that is not an error."
 
 
 def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = None, stage: str | None = None,
-         outcome: str | None = None, evidence: list | None = None, cfg: dict | None = None) -> dict:
+         outcome: str | None = None, evidence: list | None = None, cfg: dict | None = None,
+         answers: list | None = None) -> dict:
     """Exit check: record it on the running turn and post it to the chain's thread. It wakes no one, except that a
     result for the room's host reaches the host by its outcome label (dispatch.on_done). `stage`: the
     plan-split-integrate phase this ends (preset.py reads it from messages.stage). `evidence` is checked against the
-    turn's log and stored with the message; an unverified claim makes the hub relabel the done blocked. With `cfg`
+    turn's log and stored with the message; a contradicted claim makes the hub relabel the done blocked. `answers`: the
+    handoffs this hands back (dispatch.answering). A done that must name them, or whose diff has no edit event, raises
+    before anything is written: the corrected call is still this turn's first final one. With `cfg`
     (review_gate on), a finished task (next none, outcome completed) is handed to the room's reviewer (evidence.py)."""
     turn = running_turn(conn, agent_id)
     evidence = evidence or None
@@ -438,8 +441,14 @@ def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = No
                     except ToolError:  # e.g. supersedes an entry the first call already replaced
                         pass
             eids = [r[0] for r in conn.execute("select id from entries where refs=? order by id", (json.dumps([dup["id"]]),))]
+            back = [r[0] for r in conn.execute("select message_id from handoff_returns where result_id=? order by"
+                                               " message_id", (dup["id"],))]  # as first recorded, whatever this call says
             return {"recorded": True, "thread": dup["thread_id"], "duplicate": True, "note": DONE_NOTE,
+                    **({"answers": back} if back else {}),
                     **({"entries": [f"E{i}" for i in eids]} if eids else {})}
+        if verdict:
+            ev.require_edits(verdict[1])
+        answers = dispatch.answering(conn, agent_id, turn, answers, final=outcome != "progress")
         if turn is None or turn["chain_id"] is None:
             tid = dm_id(agent_id, HUMAN)
             if conn.execute("select 1 from threads where id=?", (tid,)).fetchone() is None:
@@ -463,14 +472,18 @@ def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = No
             align.release(conn)
         if verdict:
             ev.record(conn, mid, evidence, *verdict)
-        labelled = dispatch.on_done(conn, cfg, mid, agent_id, nxt, outcome, declares, *(verdict or (None, None)))
+        labelled = dispatch.on_done(conn, cfg, mid, agent_id, nxt, outcome, declares, *(verdict or (None, None)),
+                                    answers=answers)
+        if turn is not None:
+            dispatch.keep_queued(conn, agent_id)
         final = conn.execute("select outcome from messages where id=?", (mid,)).fetchone()[0]
     # only finished work goes to review: a done the member or the hub labelled otherwise is not finished
     reviewer = cfg and final == "completed" and ev.request_review(conn, cfg, agent_id, mid, summary, nxt)
     note = DONE_NOTE + (RELABEL_NOTE if labelled.get("outcome_by") == "hub" else "") + (
-        UNCHECKED_NOTE if verdict and verdict[1] == [ev.UNAVAILABLE] else "")
+        UNCHECKED_NOTE if verdict and verdict[1] and not ev.contradicted(verdict[1]) else "")
     return {"recorded": True, "note": note,
             "thread": tid, **({"entries": [f"E{i}" for i in eids]} if eids else {}),
+            **({"answers": answers} if answers and final != "progress" else {}),
             **({"evidence_status": verdict[0], "evidence_problems": verdict[1]} if verdict else {}),
             **({"review": reviewer} if reviewer else {}), **labelled}
 

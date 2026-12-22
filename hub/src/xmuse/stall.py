@@ -1,11 +1,12 @@
 """No silent stops (T7): when a member's turn ends with handoffs still unreturned, tell the assigner.
 
-Only this rule lives here; the interrupted-delivery canceling it replaces stays as it is. Everything is derived
-from existing messages: no new tables, no task state machine.
+Only this rule lives here; the interrupted-delivery canceling it replaces stays as it is. What a member owes is
+dispatch.owed: the handoffs it took on in a turn and no done has handed back, whichever other work it finished since.
 
 A notice must not feed itself (E30 P1: 13 roots grew to about 5000 turns). So:
-- a member owes only the handoffs assigned to it, not group handoffs it merely received;
-- the assigner hears about a handoff once (idempotency key), on the handoff's own causal chain (so the chain caps
+- a member owes only the handoffs assigned to it that reached one of its turns, not group handoffs it merely received
+  nor those still queued, taken back, or returned to the queue;
+- the assigner hears about a handoff once (`_told`), on the handoff's own causal chain (so the chain caps
   count every wake it causes);
 - when the member stops on the same handoff again after the assigner was told, the user gets one notice instead.
 """
@@ -24,21 +25,6 @@ REPLY_LIMIT = 2000  # characters of the member's last reply carried in a notice
 
 def enabled(cfg: dict | None) -> bool:
     return bool(cfg and cfg.get("stall_notice", True) and info_on(cfg))
-
-
-def unreturned(conn, agent_id: str) -> list[dict]:
-    """Handoffs this member owes, newer than its last non-progress done: a woken delivery (not one it only saw
-    passively in a group) that is assigned to it, or that carries no assignment at all (e.g. a hub-sent handoff).
-    Held and blocked deliveries have not reached it yet."""
-    last = conn.execute("select coalesce(max(id), 0) from messages where sender=? and kind='done'"
-                        " and coalesce(outcome, 'completed') != 'progress'", (agent_id,)).fetchone()[0]
-    return db.rows(conn.execute(
-        "select m.* from messages m join deliveries d on d.message_id=m.id"
-        " where m.kind='handoff' and d.recipient=? and m.id>? and d.wake=1 and d.state not in ('held', 'blocked')"
-        " and (exists (select 1 from entries e where e.kind='assignment' and e.assignee=d.recipient"
-        "              and e.status='active' and e.refs='[' || m.id || ']')"
-        "      or not exists (select 1 from entries e where e.kind='assignment' and e.refs='[' || m.id || ']'))"
-        " order by m.id", (agent_id, last)))
 
 
 def _rejected_cmd(conn, agent_id: str, session: str | None, started_at: float) -> str | None:
@@ -86,8 +72,15 @@ def _last_reply(end) -> str:
     return f"\nIts last reply:\n{reply}"
 
 
-def _sent(conn, key: str) -> bool:
-    return conn.execute("select 1 from messages where sender=? and idem_key=?", (HUB, key)).fetchone() is not None
+def _told(conn, agent: str) -> tuple[set[int], set[int]]:
+    """The handoffs of `agent` its assigners were told about, and those the user was told about after that. The key of a
+    notice, `stall:<agent>:<id>[,<id>...][:human]`, names what it covered."""
+    prefix, told, again = f"stall:{agent}:", set(), set()
+    for (key,) in conn.execute("select idem_key from messages where sender=? and substr(idem_key, 1, ?)=?",
+                               (HUB, len(prefix), prefix)):
+        ids = key[len(prefix):].removesuffix(":human")
+        (again if key.endswith(":human") else told).update(int(i) for i in ids.split(",") if i.isdigit())
+    return told, again
 
 
 def on_turn_end(conn, cfg: dict | None, turn: dict, end) -> None:
@@ -102,7 +95,7 @@ def on_turn_end(conn, cfg: dict | None, turn: dict, end) -> None:
 
 
 def _notify(conn, cfg: dict, turn: dict, end) -> None:
-    pending = unreturned(conn, turn["agent_id"])
+    pending = dispatch.owed(conn, turn["agent_id"])
     if not pending:
         return
     by_sender: dict[str, list] = {}
@@ -113,28 +106,32 @@ def _notify(conn, cfg: dict, turn: dict, end) -> None:
     agent = turn["agent_id"]
     dm = mail.dm_id(agent, HUMAN)
     ending, reply = _ending(conn, turn, end), _last_reply(end)
+    told, again = _told(conn, agent)
     for sender, ids in by_sender.items():
         what = ", ".join(f"#{i}" for i in ids)
         text = (f"[hub] {agent} stopped without handing back handoff {what}: {ending}."
                 f" Decide: resend, reassign, or ask the user.{reply}")
-        # one notice per (member, newest handoff it owes this assigner): a new handoff is news, a repeat is not
-        key = f"stall:{agent}:{ids[-1]}"
+        # one notice per handoff: a new one is news (the notice lists the older ones too), a repeat is not
+        key = f"stall:{agent}:{','.join(map(str, ids))}"
+        repeat = told.issuperset(ids)
         target = None if sender == HUMAN else (sender if sender in roster else h)
         try:
             if target is None or target == HUMAN:
-                mail.notice(conn, dm, text)
-            elif _sent(conn, key):
+                if not repeat:
+                    mail.notice(conn, dm, text, idem=key)
+            elif repeat:
                 # the assigner was told and the member stopped on it again: another wake would only start the
                 # same loop over, so the user decides (once)
-                mail.notice(conn, dm, f"[hub] {agent} stopped again without handing back handoff {what}"
-                                      f" after {target} was told: {ending}. Over to you: resend, reassign,"
-                                      f" or drop it.{reply}", idem=f"{key}:human")
+                if not again.issuperset(ids):
+                    mail.notice(conn, dm, f"[hub] {agent} stopped again without handing back handoff {what}"
+                                          f" after {target} was told: {ending}. Over to you: resend, reassign,"
+                                          f" or drop it.{reply}", idem=f"{key}:human")
             else:
                 # hub-originated (e.g. review) goes to the host; mentions wake whoever can run. `follows` keeps
                 # the notice on the handoff's chain, so the chain caps see every wake it leads to
                 mail.send(conn, cfg, HUB, target, text, mentions=[target], idem=key, follows=ids[-1])
         except ToolError:
             try:
-                mail.notice(conn, dm, text)
+                mail.notice(conn, dm, text, idem=key)
             except ToolError:
                 pass
