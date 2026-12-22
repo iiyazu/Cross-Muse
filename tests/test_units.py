@@ -178,7 +178,7 @@ def test_wakepack_tags_relay_and_passive_summary(make):
            why={"what": "w", "why": "y", "tradeoff": "t", "open_questions": "none", "next_action": "n"})
     conn = h.conn()
     agent = db.row(conn.execute("select * from agents where id='claude-1'"))
-    msgs = db.rows(conn.execute("select * from messages where sender='claude-2'"))
+    msgs = db.rows(conn.execute("select * from messages where sender='claude-2' and kind='handoff'"))
     cfg = {**h.hub.cfg, "recent_n": 5}
     text = wakepack.render(conn, cfg, agent, msgs, None, "/w").text
     assert text.startswith("[xmuse] Messages relayed by xmuse") and "collaborators the user assigned" in text

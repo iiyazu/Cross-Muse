@@ -55,31 +55,33 @@ def held(h):
     return [r["message_id"] for r in h.q("select message_id from dispatch_holds where released_at is null")]
 
 
-# ---- the user's words: broadcasts wake the group -------------------------------------------------------------------
+# ---- the user's words: passive by default, explicit @mentions wake only targets ------------------------------------
 
-def test_user_broadcast_wakes_every_member_and_routes_nothing(make):
-    h = team(make, wake="all")  # wake=all: a group message would otherwise wake every member
+def test_user_group_message_delivers_passively_and_mentions_wake_only_targets(make):
+    h = team(make, wake="all")  # even under wake=all, human group messages require explicit @mentions
     st, out = act(h, h.ot, act="say", to="#team", text="build the parser")
-    assert st == 200 and "routed_to" not in out  # T8a H8: a broadcast, not host-routed
+    assert st == 200 and "routed_to" not in out
     assert {r["recipient"]: (r["wake"], r["state"]) for r in h.q(
         "select recipient, wake, state from deliveries where message_id=?", out["id"])} == {
-        "coord": (1, "queued"), "e1": (1, "queued"), "e2": (1, "queued")}
+        "coord": (0, "passive"), "e1": (0, "passive"), "e2": (0, "passive")}
     quiet(h)
-    assert host_turns(h) == 1  # the hub-run host runs; desktop members never do
+    assert host_turns(h) == 0
     st, out = act(h, h.ot, act="say", text="no to: the room")  # no `to` at all
     assert out["thread"] == "#room" and "routed_to" not in out
     out = h.send("#team", "from the terminal")  # the CLI is the user too
-    assert "routed_to" not in out and out["woken"] == ["coord"]  # desktop members keep wake deliveries, no turns
-    # named: as before
+    assert "routed_to" not in out and out["woken"] == []
+    # explicit @mention wakes strictly the named target (no broadcast / wake=all leak)
     st, out = act(h, h.ot, act="say", to="#team", text="e1, this one is yours", mentions=["e1"])
     assert "routed_to" not in out
     assert {r["recipient"] for r in h.q("select recipient from deliveries where message_id=? and wake=1",
-                                        out["id"])} == {"coord", "e1", "e2"}  # wake=all, as before
+                                        out["id"])} == {"e1"}
     st, out = act(h, h.ot, act="say", to="e2", text="a DM")
     assert "routed_to" not in out and out["thread"] == "dm:e2+human"
-    # a member's words are not the user's
+    # Ordinary agent group messages also stay passive without explicit @mentions; structured kinds keep routing.
     out = h.tool("e1", "xmuse_send", to="#team", body="anyone?")["result"]
-    assert "routed_to" not in out and set(out["woken"]) == {"coord"}  # wake=all; e2 is desktop, never woken by the hub
+    assert "routed_to" not in out and out["woken"] == []
+    out_q = h.tool("e1", "xmuse_send", to="#team", body="need alignment?", kind="question")["result"]
+    assert "routed_to" not in out_q and set(out_q["woken"]) == {"coord"}  # wake=all; e2 is desktop, never woken by the hub
 
 
 def test_private_group_words_are_not_routed_to_the_host(make):
@@ -96,19 +98,18 @@ def test_private_group_words_are_not_routed_to_the_host(make):
 def test_no_room_no_routing(make):
     h = make([("coord", "claude"), ("e1", "claude", {"desktop": True})])
     out = h.send("#team", "nobody hosts")
-    # T8a H8: a user message with no @ is a broadcast, so both agents wake; but nothing is routed by duty
-    assert "routed_to" not in out and out["woken"] == ["coord"]  # (e1 is a desktop member: the hub never wakes it)
+    assert "routed_to" not in out and out["woken"] == []
 
 
 # ---- the host's identity -------------------------------------------------------------------------------------------
 
 def test_host_identity_in_its_wake_pack(make):
     h = team(make)
-    h.send("#team", "plan the release")
+    h.send("#team", "@coord plan the release", mentions=["coord"])
     quiet(h)
     [c] = h.claude_calls()
     assert dispatch.HOST_DUTY in c["prompt"] and "Do not write code yourself" in c["prompt"]
-    h.send("#team", "and the changelog")
+    h.send("#team", "@coord and the changelog", mentions=["coord"])
     quiet(h)
     second = h.claude_calls()[1]["prompt"]
     assert dispatch.HOST_LINE in second and dispatch.HOST_DUTY not in second  # resumed session: one line
@@ -332,7 +333,7 @@ def test_view_fields(make):
     assert w["member"] == "e1" and w["handoff_id"] == h1 and w["since"] <= time.time()
     assert v["host_wait"]["results_held"] == 0 and v["host_wait"]["wake_at"] is None
     assert {m["id"]: m["wakes_hour"] for m in v["members"]}["e1"] == 1  # a desktop member: the handoff's wake
-    h.send("#team", "status?")
+    h.send("#team", "@coord status?", mentions=["coord"])
     quiet(h)
     _, v = view(h, h.ot)
     assert {m["id"]: m["wakes_hour"] for m in v["members"]}["coord"] == 1

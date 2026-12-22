@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 from pathlib import Path
 
-from . import agents, align, api, audit, auth, config, db, dispatch, hublock, mail, memoryos, otel, peer, preset, registry
+from . import agents, align, api, audit, auth, config, db, dispatch, hublock, mail, memoryos, milestone, otel, peer, preset, registry
 from . import share, snapshot, threads
 from . import wakepack
 from . import otel_remote
@@ -86,6 +86,7 @@ class Hub:
         self.join_lock, self.started_at = threading.Lock(), time.time()
         self.version = rooms.stored_version(self.db())
         self.engine = Engine(state, self.cfg, self.db, {}, self.ws)
+        self.engine.on_progress = self._notify_relay
         policy = os.environ.get("XMUSE_SHELL_POLICY") or "auto"
         if policy not in POLICIES:
             raise SystemExit(f"XMUSE_SHELL_POLICY must be one of {', '.join(POLICIES)}, not {policy!r}")
@@ -158,12 +159,17 @@ class Hub:
                     **({"entries": out["entries"]} if out.get("entries") else {}),
                     **{k: out[k] for k in ("blocked", "released", "routed_to") if out.get(k)},
                     **({"duplicate": True} if out.get("duplicate") else {})}
+        if name == "xmuse_dependency":
+            out = milestone.act(conn, agent, args)
+            if out.get("released"):
+                self.engine.kick()
+            return out
         if name == "xmuse_inbox":
             return mail.inbox(conn, agent, args.get("unread_only", True))
         if name == "xmuse_ack":
             return {"acked": mail.ack(conn, agent, args["ids"], args.get("outcome"))}
         if name == "xmuse_thread":
-            return mail.thread(conn, agent, args["id"], args.get("query"), args.get("limit", 20))
+            return mail.thread(conn, agent, args["id"], args.get("query"), args.get("limit", 20), args.get("before"))
         if name == "xmuse_leave_thread":
             return threads.leave(conn, agent, args["thread"])
         if name == "xmuse_context" and not config.alignment_on(self.cfg):  # M1 behaviour: recent messages only
@@ -275,9 +281,11 @@ class Hub:
             return {"ok": True, "already": True, "canceled": [], "interrupted": []}
         with db.tx(conn):
             spared = [r[0] for r in conn.execute(
-                "select recipient from deliveries where message_id=? and state in ('queued','held','blocked')", (mid,))]
+                "select recipient from deliveries where message_id=?"
+                " and (state in ('queued','held','blocked') or (state='passive' and read_at is null))", (mid,))]
             conn.execute("update deliveries set state='canceled', updated_at=? where message_id=?"
-                         " and state in ('queued','held','blocked')", (db.now(), mid))
+                         " and (state in ('queued','held','blocked') or (state='passive' and read_at is null))",
+                         (db.now(), mid))
             turns = [r[0] for r in conn.execute(
                 "select distinct d.turn_id from deliveries d join turns t on t.id=d.turn_id"
                 " where d.message_id=? and d.state='admitted' and t.state='running'", (mid,))]
@@ -608,6 +616,10 @@ class Hub:
                 rooms.save_version(conn, self.version)
             return self.version
 
+    def _notify_relay(self) -> None:
+        with self.relay_cv:
+            self.relay_cv.notify_all()
+
     def wait_change(self, v: int, wait: float) -> int:
         """Long poll: requests notify relay_cv; engine-side changes (turns, statuses) are seen within 0.5 s."""
         deadline = time.monotonic() + wait
@@ -738,6 +750,27 @@ class Hub:
             raise rooms.ApiError(threads.STATUS.get(e.code) or (404 if e.code.startswith("unknown_") else 400),
                                  e.code, e.message)
 
+    def act_invoke(self, p: rooms.Principal, b: dict) -> dict:
+        # A separate act fails closed against an older hub. Keep the arguments out of the timeline.
+        if p.kind != "operator" or p.client != "t3" or p.member is not None:
+            raise rooms.ApiError(403, "operator_only", "requires T3 operator")
+        a, text, to = b.get("invocation"), b.get("text"), b.get("to")
+        if not isinstance(a, dict) or not isinstance(text, str) or not isinstance(to, str):
+            raise rooms.ApiError(400, "bad_request", "invalid invocation")
+        name, target = a.get("name"), a.get("agentId")
+        prefix = {"skill": "$", "command": "/"}.get(a.get("kind")) if isinstance(a.get("kind"), str) else None
+        if (not prefix or not isinstance(name, str) or not name or not isinstance(target, str)
+                or text.split(maxsplit=1)[:1] != [prefix + name] or text != text.strip()
+                or b.get("mentions") != [target] or b.get("reply_to") is not None
+                or len(text) > self.cfg["body_limit"]):
+            raise rooms.ApiError(400, "bad_request", "requires exactly one bound member and one action")
+        binding = {k: a.get(k) for k in ("threadId", "agentId", "instanceId", "cwd", "xmuseThreadId", "sessionKey")}
+        out = mail.send(self.db(), self.cfg, config.HUMAN, to, f"@{target} · {prefix}{name}",
+                        mentions=[target], via=self._via(p), invocation={"binding": binding, "text": text,
+                        "kind": a["kind"], "name": name, "agentId": target, "xmuseThreadId": to})
+        self.engine.kick()
+        return {"id": out["id"], "thread": out["thread_id"]}
+
     def act_say(self, p: rooms.Principal, b: dict) -> dict:
         to, text, mentions = b.get("to") or "#room", b.get("text"), b.get("mentions") or []  # no to: the room (§8.4)
         if not isinstance(to, str) or not isinstance(text, str) or not text.strip() or not isinstance(mentions, list):
@@ -781,8 +814,7 @@ class Hub:
         elif aid.startswith("share:"):  # a member asks to share a user DM (approvals[].kind share)
             return self.approve_share(aid, decision)
         else:
-            if "opencode" not in self.engine.drivers:
-                raise rooms.ApiError(404, "unknown_approval", f"no approval {aid}")
+            # admin_approve resolves the driver from the request owner, including in T3-only rooms.
             return {"ok": True, **{k: v for k, v in (self.admin_approve(
                 {"id": aid, "decision": decision}, via=self._via(p)) or {}).items() if k == "expired"}}
         return {"ok": True}

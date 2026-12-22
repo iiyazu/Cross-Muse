@@ -27,11 +27,15 @@ class Engine:
         self.q: queue.Queue = queue.Queue()
         self.adapters = {}  # turn id -> adapter that runs it
         self.shell_policy = "auto"  # Hub sets it from its own environment (XMUSE_SHELL_POLICY), never from config
-        self.progress_state = cfg["_progress"] = {}  # H4: turn_id -> {tools, last_tool, text}; memory only
+        self.progress_state = cfg["_progress"] = {}  # H4: turn_id -> {tools, last_tool, text, ...}; memory only
+        self.turn_activity = cfg["_turn_activity"] = {}  # memory-only public execution progress per turn (max 20)
         self.otel_kick = None  # Hub sets this to the OTel exporter's kick when export is enabled; else None
+        self.on_progress = None  # Hub sets this to wake long-poll view waiters on progress ticks
         self._progress_lock = threading.Lock()
         self._progress_tick = 0.0
         self._overlap_pre = {}  # turn id -> (snapshot entries, head): taken before adapter.start
+        self._pending_passive: dict[int, list[int]] = {}  # turn id -> passive delivery ids committed only on turn success
+        self._turn_meta: dict[int, dict] = {}  # turn id -> {member, thread, started_at}
         self._recover()
 
     # ---- events from other threads -------------------------------------------------
@@ -51,20 +55,65 @@ class Engine:
         """Live turn progress from an adapter thread (H4). Memory only; the DB fingerprint moves at most once a
         second so long-polling sidebars refresh without a storm."""
         now = db.now()
+        ticked = False
         with self._progress_lock:
-            e = self.progress_state.setdefault(turn_id, {"tools": 0, "last_tool": None, "text": ""})
+            meta = self._turn_meta.get(turn_id)
+            if meta is None:
+                row = self.db().execute(
+                    "select t.agent_id, c.thread_id, t.started_at from turns t"
+                    " left join chains c on c.id=t.chain_id where t.id=?",
+                    (turn_id,),
+                ).fetchone()
+                if row and row[0] and row[1]:
+                    meta = {"member": row[0], "thread": row[1], "started_at": row[2] or now}
+                    self._turn_meta[turn_id] = meta
+            e = self.progress_state.setdefault(
+                turn_id, {"tools": 0, "last_tool": None, "text": "", "phase": None, "items": [],
+                          "thread": meta["thread"] if meta else None}
+            )
+            if meta and not e.get("thread"):
+                e["thread"] = meta["thread"]
             if "tools" in update:
                 e["tools"] = update["tools"]
             if "last_tool" in update:
                 e["last_tool"] = update["last_tool"]
+            if "phase" in update:
+                e["phase"] = update["phase"]
+            if "items" in update and isinstance(update["items"], list):
+                e["items"] = [dict(it) for it in update["items"][-12:] if isinstance(it, dict)]
             if "text" in update and isinstance(update["text"], str):
                 e["text"] = update["text"][-400:]  # the latest part: the panel draws it as the member's live draft
             e["updated_at"] = now
+            if meta:
+                self.turn_activity[turn_id] = {
+                    "turn": turn_id,
+                    "member": meta["member"],
+                    "thread": meta["thread"],
+                    "status": "running",
+                    "phase": e.get("phase"),
+                    "tools": int(e.get("tools") or 0),
+                    "last_tool": e.get("last_tool"),
+                    "items": [dict(it) for it in (e.get("items") or [])],
+                    "started_at": meta["started_at"],
+                    "ended_at": None,
+                    "updated_at": now,
+                }
+                self._prune_turn_activity()
             if now - self._progress_tick >= 1.0:
                 self._progress_tick = now
+                ticked = True
                 conn = self.db()
                 conn.execute("insert into meta(key, value) values('progress_tick', '1')"
                              " on conflict(key) do update set value=cast(value as integer)+1")
+        if ticked and self.on_progress is not None:
+            self.on_progress()
+
+    def _prune_turn_activity(self) -> None:
+        if len(self.turn_activity) <= 20:
+            return
+        completed = sorted(k for k, v in self.turn_activity.items() if v.get("status") != "running")
+        for k in completed[: max(0, len(self.turn_activity) - 20)]:
+            self.turn_activity.pop(k, None)
 
     def compacted(self, vendor_session: str) -> None:
         """The vendor compacted this session: its next wake gets a full alignment snapshot."""
@@ -152,12 +201,14 @@ class Engine:
             # answered in its thread afterwards. Read but unanswered mail still wakes: a missed wake breaks the chain.
             conn.execute(
                 "update deliveries set state='done', updated_at=? where recipient=? and wake=1 and state='queued'"
+                " and not exists (select 1 from milestone_waits w where w.message_id=deliveries.message_id)"
                 " and (acked_at is not null or (read_at is not null and exists (select 1 from messages m0 join"
                 " messages r on r.thread_id=m0.thread_id where m0.id=deliveries.message_id and r.sender=?"
                 " and r.created_at>=deliveries.read_at)))", (db.now(), agent["id"], agent["id"]))
         pending = db.rows(conn.execute(
-            "select d.id did, m.*, c.state cstate, c.wakes cwakes, c.max_wakes, c.tokens ctokens, c.max_tokens"
+            "select d.id did, m.*, i.payload invocation, c.state cstate, c.wakes cwakes, c.max_wakes, c.tokens ctokens, c.max_tokens"
             " from deliveries d join messages m on m.id=d.message_id join chains c on c.id=m.chain_id"
+            " left join t3_invocations i on i.message_id=m.id"
             " where d.recipient=? and d.wake=1 and d.state='queued' order by m.id", (agent["id"],)))
         if not pending:
             return
@@ -181,6 +232,10 @@ class Engine:
             rooms.setdefault(route.get(p["id"], p["thread_id"]), []).append(p)
         tname = min(rooms, key=lambda t: rooms[t][0]["id"])
         mine = rooms[tname]
+        # Native commands must start at byte zero, never batched with a wake pack.
+        boundary = next((i for i, m in enumerate(mine) if m["invocation"]), len(mine))
+        mine = mine[:boundary or 1]
+        action = json.loads(mine[0]["invocation"]) if not boundary else None
         session = db.row(conn.execute(
             "select * from sessions where agent_id=? and state='current' and thread_id=?", (agent["id"], tname)))
         claimed = False
@@ -214,6 +269,12 @@ class Engine:
         else:
             adapter = driver.headless
             fresh = session is None  # never rotated automatically (design §4.1 principle 9)
+        if action and (fresh or agent["vendor"] != "t3" or session["native_id"] != action["nativeId"]
+                       or session["vendor_session"] != action["binding"]["threadId"]
+                       or tname != action["xmuseThreadId"] or action["binding"] not in mail.t3_sessions(conn, self.ws)):
+            conn.execute("update deliveries set state='failed', updated_at=? where id=?", (db.now(), mine[0]["did"]))
+            mail.notice(conn, tname, "T3 action canceled: member session changed")
+            return
         with db.tx(conn):
             # Pause is a safety switch and other threads set it (preset.pause, resume/pause admin): decide it in the
             # same transaction that creates the turn, not from the agent list read at the start of this kick.
@@ -231,6 +292,8 @@ class Engine:
                              [(tid, db.now(), db.now(), p["did"]) for p in mine])
             for c in {p["chain_id"] for p in mine}:
                 conn.execute("update chains set wakes=wakes+1 where id=?", (c,))
+        with self._progress_lock:
+            self._turn_meta[tid] = {"member": agent["id"], "thread": tname, "started_at": db.now()}
         # settings.cwd: an agent working in its own git worktree (plan-split-integrate executors, T13)
         cwd = db.workdir(agent, self.ws)
         if self.cfg.get("file_overlap_notice", True):
@@ -238,17 +301,20 @@ class Engine:
                 self._overlap_pre[tid] = overlap.snapshot(cwd)  # (entries, head, too_many)
             except Exception:
                 log.exception("overlap snapshot failed for turn %s", tid)
-        with memoryos.cause("turn", tid):  # MemoryOS calls while building the wake pack are for this turn
-            pack = wakepack.render(conn, self.cfg, agent, mine, None if fresh else session["id"], str(cwd))
-        with db.tx(conn):  # passive messages are now summarized to the agent; the session has seen this alignment
-            conn.execute("update deliveries set read_at=? where recipient=? and state='passive' and read_at is null",
-                         (db.now(), agent["id"]))
-            conn.execute("update turns set align_tokens=?, align_mode=?, view_entries=? where id=?",
-                         (pack.tokens, pack.mode, pack.view_entries, tid))
-            if not fresh:
-                conn.execute("insert or replace into seen values(?,?)", (session["id"], pack.seq))
-        spec = TurnSpec(tid, agent, None if fresh else session["vendor_session"], pack.text, cwd,
-                        self.state / "runs" / f"turn-{tid}.jsonl", tname)
+        pack = None
+        if not action:  # no passive reads, watermark or alignment changes for a native invocation
+            with memoryos.cause("turn", tid):  # MemoryOS calls while building the wake pack are for this turn
+                pack = wakepack.render(conn, self.cfg, agent, mine, None if fresh else session["id"], str(cwd))
+            if pack.passive_read_ids:
+                # Commit passive read_at only after the turn succeeds so startup/delivery failures preserve them for retry.
+                self._pending_passive[tid] = list(pack.passive_read_ids)
+            with db.tx(conn):
+                conn.execute("update turns set align_tokens=?, align_mode=?, view_entries=? where id=?",
+                             (pack.tokens, pack.mode, pack.view_entries, tid))
+                if not fresh:
+                    conn.execute("insert or replace into seen values(?,?)", (session["id"], pack.seq))
+        spec = TurnSpec(tid, agent, None if fresh else session["vendor_session"], action["text"] if action else pack.text,
+                        cwd, self.state / "runs" / f"turn-{tid}.jsonl", tname, action)
         self.adapters[tid] = adapter
         try:
             info = adapter.start(spec)
@@ -262,7 +328,7 @@ class Engine:
                 (agent["id"], info.get("handle"), info.get("cwd", str(cwd)), "hub", tname, db.now())).lastrowid
             conn.execute("update turns set pid=?, handle=?, session_id=coalesce(session_id, ?) where id=?",
                          (info.get("pid"), info.get("handle"), sid, tid))
-            if sid:
+            if sid and pack:
                 conn.execute("insert or replace into seen values(?,?)", (sid, pack.seq))
 
     def _over(self, conn, chain_id: int, agent_id: str, hop: int) -> str | None:
@@ -332,15 +398,22 @@ class Engine:
         agent = db.row(conn.execute("select * from agents where id=?", (turn["agent_id"],)))
         u = end.usage
         dstate = {"succeeded": "done", "failed": "failed", "interrupted": "canceled"}[end.status]
+        passive_ids = self._pending_passive.pop(turn["id"], [])
         with db.tx(conn):
             conn.execute("update turns set state=?, ended_at=?, error=? where id=?",
                          (end.status, db.now(), "; ".join(x for x in (end.error, end.note) if x) or None, turn["id"]))
+            if end.status == "succeeded" and not end.retry_at and not end.requeue and passive_ids:
+                conn.execute(
+                    f"update deliveries set read_at=? where id in ({','.join('?' * len(passive_ids))})"
+                    " and read_at is null",
+                    (db.now(), *passive_ids),
+                )
             if end.retry_at or end.requeue:  # the messages were not handled: put them back
                 conn.execute("update chains set wakes=max(wakes-1, 0) where id in (select m.chain_id from deliveries"
                              " d join messages m on m.id=d.message_id where d.turn_id=? and d.state='admitted')",
                              (turn["id"],))
-                conn.execute("update deliveries set state='queued', turn_id=null, updated_at=? where turn_id=?"
-                             " and state='admitted'", (db.now(), turn["id"]))
+                conn.execute("update deliveries set state='queued', turn_id=null, read_at=null, updated_at=?"
+                             " where turn_id=? and state='admitted'", (db.now(), turn["id"]))
                 if end.retry_at:
                     conn.execute("update agents set paused_until=? where id=?", (end.retry_at, agent["id"]))
                 if end.requeue == "hold":
@@ -348,25 +421,57 @@ class Engine:
                 if end.requeue == "fresh" and turn["session_id"]:
                     conn.execute("update sessions set state='retired', retired_at=? where id=?",
                                  (db.now(), turn["session_id"]))
-            conn.execute("update deliveries set state=?, updated_at=? where turn_id=? and state='admitted'",
-                         (dstate, db.now(), turn["id"]))
+            if end.status != "succeeded":
+                conn.execute("update deliveries set state=?, read_at=null, updated_at=?"
+                             " where turn_id=? and state='admitted'", (dstate, db.now(), turn["id"]))
+            else:
+                conn.execute("update deliveries set state=?, updated_at=? where turn_id=? and state='admitted'",
+                             (dstate, db.now(), turn["id"]))
             conn.execute("insert or replace into usage values(?,?,?,?,?,?,?,?,?,?,?,?)",
                          (turn["id"], agent["id"], agent["vendor"], u.model or agent["model"], u.mode, u.input,
                           u.cache_read, u.cache_write, u.output, u.context, u.calls, db.now()))
             if turn["session_id"]:
-                prev = conn.execute("select context_tokens from sessions where id=?", (turn["session_id"],)).fetchone()[0]
-                conn.execute("update sessions set vendor_session=coalesce(?, vendor_session), context_tokens=?,"
-                             " total_tokens=total_tokens+?, wakes=wakes+1 where id=?",
-                             (end.session, u.context, u.total, turn["session_id"]))
-                # the pack may not have been read: re-send the snapshot next time. A context that fell sharply
-                # means the vendor compacted (the signal every vendor shares, and dsh's only one)
-                if end.status != "succeeded" or 0 < u.context < prev * self.cfg["compact_drop_ratio"]:
-                    conn.execute("delete from seen where session_id=?", (turn["session_id"],))
+                srow = conn.execute("select vendor_session, context_tokens, native_id from sessions where id=?",
+                                    (turn["session_id"],)).fetchone()
+                if srow is not None:
+                    vs, prev, native = srow
+                    if end.status != "succeeded" and vs is None and not end.session:
+                        # A fresh turn failed before establishing any vendor session: retire the empty row so the
+                        # next retry stays fresh and includes earlier context.
+                        conn.execute("update sessions set state='retired', retired_at=? where id=?",
+                                     (db.now(), turn["session_id"]))
+                        conn.execute("delete from seen where session_id=?", (turn["session_id"],))
+                    else:
+                        # Store the last known provider id atomically with its watermark. Missing metadata is not a change.
+                        replaced = native is not None and end.native_id is not None and native != end.native_id
+                        conn.execute("update sessions set vendor_session=coalesce(?, vendor_session), context_tokens=?,"
+                                     " native_id=coalesce(?, native_id), total_tokens=total_tokens+?, wakes=wakes+1 where id=?",
+                                     (end.session, u.context, end.native_id, u.total, turn["session_id"]))
+                        # the pack may not have been read: re-send the snapshot next time. A context that fell sharply
+                        # means the vendor compacted (the signal every vendor shares, and dsh's only one)
+                        if replaced or end.status != "succeeded" or 0 < u.context < prev * self.cfg["compact_drop_ratio"]:
+                            conn.execute("delete from seen where session_id=?", (turn["session_id"],))
             if turn["chain_id"]:
                 conn.execute("update chains set tokens=tokens+? where id=?", (u.total, turn["chain_id"]))
         self.adapters.pop(turn["id"], None)
         with self._progress_lock:
             self.progress_state.pop(turn["id"], None)
+            self._turn_meta.pop(turn["id"], None)
+            act = self.turn_activity.get(turn["id"])
+            if act is not None:
+                items = act.get("items") or []
+                if items:
+                    settled = "completed" if end.status == "succeeded" else end.status
+                    act["items"] = [
+                        {**it, "status": settled} if it.get("status") == "in_progress" else dict(it)
+                        for it in items
+                    ]
+                    act["status"] = end.status
+                    act["ended_at"] = db.now()
+                    act["updated_at"] = act["ended_at"]
+                    self._prune_turn_activity()
+                else:
+                    self.turn_activity.pop(turn["id"], None)
         pre = self._overlap_pre.pop(end.turn_id, None)
         if pre is not None and self.cfg.get("file_overlap_notice", True):
             overlap.record_turn_end(self.db(), self.cfg, turn["agent_id"], end.turn_id,
@@ -409,8 +514,12 @@ class Engine:
                                 turn["chain_id"])
                 else:
                     with db.tx(conn):
-                        conn.execute("update deliveries set wake=0, updated_at=? where message_id=?",
-                                     (db.now(), mid))
+                        conn.execute(
+                            "update deliveries set wake=0,"
+                            " state=case when state='queued' then 'passive' else state end,"
+                            " updated_at=? where message_id=?",
+                            (db.now(), mid),
+                        )
             else:
                 mail.notice(conn, thread, f"turn {turn['id']} of {agent['id']} ended without xmuse_send or xmuse_done;"
                                           " its reply, if any, reached no one", turn["chain_id"])
@@ -426,6 +535,32 @@ class Engine:
                         u.mode, warn_at, turn["id"], agent["id"], u.total,
                         u.input, u.cache_read, u.cache_write, u.output)
         self._on_kick()
+
+    def _approval_source(self, conn, agent_id: str, session: str, req: dict,
+                         ancestors=()) -> tuple[int | None, str | None, int | None]:
+        turn_id = req.get("turn_id")
+        if isinstance(turn_id, bool) or not isinstance(turn_id, int):
+            turn_id = None
+        if turn_id is None and req.get("current_run", True):
+            rt = mail.running_turn(conn, agent_id)
+            if rt is not None:
+                sessions = {s for s in (session, *ancestors) if s}
+                rt_vs = rt.get("handle")
+                if not rt_vs and rt.get("session_id"):
+                    r = conn.execute("select vendor_session from sessions where id=?", (rt["session_id"],)).fetchone()
+                    rt_vs = r[0] if r else None
+                if not sessions or rt_vs in sessions:
+                    turn_id = rt["id"]
+        if turn_id is None:
+            return None, None, None
+        src = conn.execute(
+            "select m.id, m.thread_id from deliveries d join messages m on m.id=d.message_id"
+            " where d.turn_id=? and d.recipient=? order by m.id desc limit 1",
+            (turn_id, agent_id),
+        ).fetchone()
+        if src is not None:
+            return turn_id, src[1], src[0]
+        return turn_id, None, None
 
     def _on_approval(self, agent_id, session: str, req: dict, ancestors=(), human: bool = False) -> None:
         conn = self.db()
@@ -463,10 +598,12 @@ class Engine:
         auto = auto_decision(req.get("action"), req.get("resources"), self.shell_policy,
                              str(db.workdir(row, self.ws))) \
             if row["vendor"] == "opencode" and drv is not None else None
+        turn_id, thread_id, message_id = self._approval_source(conn, agent_id, session, req, ancestors)
         with db.tx(conn):
             cur = conn.execute("insert or ignore into approvals(id, agent_id, vendor_session, action, resources,"
-                               " created_at) values(?,?,?,?,?,?)", (req["id"], agent_id, session, req.get("action"),
-                                                                    json.dumps(req.get("resources")), db.now()))
+                               " created_at, turn_id, thread_id, message_id) values(?,?,?,?,?,?,?,?,?)",
+                               (req["id"], agent_id, session, req.get("action"),
+                                json.dumps(req.get("resources")), db.now(), turn_id, thread_id, message_id))
             if cur.rowcount == 0:
                 log.warning("approval %s already registered; keeping the existing row", req["id"])
         if self.shell_policy == "open-experiment" and req.get("action") == "shell" and \
@@ -547,9 +684,10 @@ class Engine:
         self._on_kick()
 
     def _recover(self) -> None:
-        """Hub restart: turns that were running have no live adapter; requeue their messages."""
+        """Requeue normal wakes. A native action may have run already, so never replay it implicitly."""
         conn = self.db()
         self._recovered_turns: list[tuple[dict, str | None]] = []
+        interrupted = []
         with db.tx(conn):
             for t in db.rows(conn.execute("select * from turns where state='running'")):
                 vs = None
@@ -559,8 +697,19 @@ class Engine:
                 self._recovered_turns.append((t, vs))
                 conn.execute("update turns set state='failed', ended_at=?, error='hub restarted' where id=?",
                              (db.now(), t["id"]))
-                conn.execute("update deliveries set state='queued', turn_id=null where turn_id=? and state='admitted'",
-                             (t["id"],))
+                action = conn.execute(
+                    "select m.thread_id from deliveries d join t3_invocations i on i.message_id=d.message_id"
+                    " join messages m on m.id=i.message_id where d.turn_id=? and d.state='admitted'", (t["id"],)
+                ).fetchone()
+                if action:
+                    conn.execute("update deliveries set state='failed', updated_at=? where turn_id=? and state='admitted'",
+                                 (db.now(), t["id"]))
+                    interrupted.append((action[0], t["agent_id"]))
+                else:
+                    conn.execute("update deliveries set state='queued', turn_id=null where turn_id=? and state='admitted'",
+                                 (t["id"],))
+        for thread, member in interrupted:
+            mail.notice(conn, thread, f"Hub 重启，@{member} 的原生动作结果未知。未自动重试，请先核对原线程。")
 
     def recover_drivers(self) -> None:
         """Called by Hub after drivers are attached: let external-executor drivers (e.g. T3) stop orphaned runs."""
@@ -586,4 +735,4 @@ class Engine:
                                          " where id=? and state='pending'", (db.now(), a["id"]))
                         mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", HUMAN),
                                     f"审批 {a['id']} 已过期（hub 重启时停掉了 {a['agent_id']} 在 T3 里的那次运行，"
-                                    f"请求随之取消；它的消息已重新排队）")
+                                    f"请求随之取消，请核对原线程）")

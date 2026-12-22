@@ -116,7 +116,7 @@ def release(conn) -> list[str]:
     out = []
     for d in db.rows(conn.execute("select d.id, d.recipient, d.message_id, c.state chain from deliveries d"
                                   " join messages m on m.id=d.message_id join chains c on c.id=m.chain_id"
-                                  " where d.state='blocked'")):
+                                  " where d.state='blocked' and not exists (select 1 from milestone_waits w where w.message_id=d.message_id)")):
         es = db.rows(conn.execute("select * from entries where kind='assignment' and assignee=? and refs=?",
                                   (d["recipient"], json.dumps([d["message_id"]]))))
         if any(_blocked(conn, e) for e in es):

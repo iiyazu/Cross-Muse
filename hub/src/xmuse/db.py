@@ -108,7 +108,8 @@ create table if not exists preset_events(
 create table if not exists approvals(
   id text primary key, agent_id text not null, vendor_session text, action text,
   resources text, state text not null default 'pending', decision text,
-  created_at real not null, decided_at real);
+  created_at real not null, decided_at real,
+  turn_id integer, thread_id text, message_id integer);
 create table if not exists room(             -- the room this workspace is (D2, contract XMUSE2-VIEW-API v0): one row
   id text primary key, name text not null, dir text not null, host text, created_at real not null);
 create table if not exists operators(        -- sidebar / external client operator tokens
@@ -118,6 +119,32 @@ create table if not exists invites(          -- one-time invitation codes (/v1/a
   name text, created_by text, created_at real not null, expires_at real not null, used_at real, used_by text);
 create table if not exists otel_marks(      -- OTel export dedup (otel.py): rows already shipped
   kind text not null, id text not null, primary key(kind, id));
+-- Targeted artifacts and waits share the existing message/delivery transaction.
+create table if not exists milestones(
+  thread_id text not null, producer text not null, key text not null, version integer not null,
+  facts text not null, digest text not null, test text not null, turn_id integer not null,
+  primary key(thread_id, producer, key, version));
+create table if not exists milestone_waits(
+  thread_id text not null, consumer text not null, step text not null, producer text not null,
+  key text not null, message_id integer unique,
+  primary key(thread_id, consumer, step));
+create table if not exists native_milestone_receipts(
+  id integer primary key, turn_id integer not null, command text not null, exit_code integer,
+  complete integer not null, hashes text not null);
+create index if not exists native_milestone_receipts_turn on native_milestone_receipts(turn_id,id);
+create table if not exists milestone_artifacts(
+  thread_id text not null, producer text not null, key text not null, version integer not null, hashes text not null,
+  primary key(thread_id,producer,key,version));
+-- Unknown producers are recorded without creating a dependency edge or wake.
+create table if not exists milestone_needs(
+  thread_id text not null, consumer text not null, step text not null, requirement text not null,
+  turn_id integer not null, nominee text, producer text, key text, assumption text not null default '',
+  primary key(thread_id, consumer, step));
+-- Adoption is explicit at a tool boundary; looking at a pack is not adopting it.
+create table if not exists milestone_adoptions(
+  thread_id text not null, consumer text not null, step text not null, version integer not null,
+  digest text not null, assumption text not null, turn_id integer not null,
+  primary key(thread_id, consumer, step, version));
 create table if not exists meta(key text primary key, value text not null);  -- view_version
 create table if not exists share_marks(      -- user DMs released for sharing (T3, share.py); target '' = to anyone
   message_id integer not null, target text not null default '', created_at real not null,
@@ -131,6 +158,8 @@ create table if not exists evidence(         -- xmuse_done evidence and the hub'
   message_id integer primary key, items text not null,  -- items: JSON [{kind, ref, result}]
   status text not null,                      -- verified | unverified (no row: none)
   problems text not null default '[]', checked_at real not null);
+create table if not exists t3_invocations(
+    message_id integer primary key references messages(id) on delete cascade, payload text not null);
 create table if not exists dispatches(        -- host handoffs, one per assignee, until a result returns them (dispatch.py)
   id integer primary key, message_id integer not null, entry_id integer, host text not null, member text not null,
   notify text not null default 'batch',      -- batch | now (wake the host as soon as this one is back)
@@ -181,6 +210,8 @@ COLUMNS = [("turns", "view_entries", "integer"),  # entries in the agent's view 
            ("sessions", "compacting", "integer not null default 0"),
            # room binding: the thread whose turns resume this session (null = pre-binding / room-less)
            ("sessions", "thread_id", "text"),
+           # T3 keeps its own thread id in vendor_session. Remember the last provider id across hub restarts.
+           ("sessions", "native_id", "text"),
            # when the last hub-run compaction of the session succeeded: the size the view shows is stale until a turn
            ("sessions", "compacted_at", "real"),
            # the user took a message back (panel "撤回"): its body is replaced, this is when
@@ -190,7 +221,11 @@ COLUMNS = [("turns", "view_entries", "integer"),  # entries in the agent's view 
            # entry_events.msg: the message whose send caused this op (otel span events stay stable across replays)
            ("entry_events", "msg", "integer"),
            # standalone operator tokens (POST /v1/operator): client label (e.g. "t3")
-           ("operators", "client", "text")]
+           ("operators", "client", "text"),
+           # structured source link for inline approval placement in room timelines
+           ("approvals", "turn_id", "integer"),
+           ("approvals", "thread_id", "text"),
+           ("approvals", "message_id", "integer")]
 
 
 def init(path) -> sqlite3.Connection:

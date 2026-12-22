@@ -571,3 +571,47 @@ def test_t3_opencode_and_native_opencode_slot_collision_is_symmetric(tmp_path, m
     with pytest.raises(SystemExit) as e3:
         xinit.add_agent(st2, "t3o2", "t3", model="opencode/opencode-go/muse-spark-1.3-contributor")
     assert "opencode.json" in str(e3.value)
+
+
+def test_native_session_change_survives_hub_restart_and_missing_bridge_metadata(make, tmp_path):
+    from xmuse.server import Hub
+
+    h = t3_make(make, tmp_path)
+    plan(h, *({"result": {"nativeId": x}} for x in ("first", None, "other", "other")))
+    h.send("c1", "The offset unit is bytes", kind="decision")
+    h.wait_quiet()
+    h.stop_hub()
+    h.hub = Hub(h.state, human_check=False)
+    h.hub.start()
+    h.send("c1", "missing metadata")
+    h.wait_quiet()
+    session, = h.q("select id, native_id from sessions where agent_id='c1' and state='current'")
+    assert session["native_id"] == "first" and h.q("select 1 from seen where session_id=?", session["id"])
+    h.send("c1", "provider moved")
+    h.wait_quiet()
+    assert h.q("select native_id from sessions where id=?", session["id"]) == [{"native_id": "other"}]
+    assert not h.q("select 1 from seen where session_id=?", session["id"])
+    h.send("c1", "resync")
+    h.wait_quiet()
+    assert h.turns()[-1]["align_mode"] == "snapshot"
+    assert "The offset unit is bytes" in calls(h)[-1]["text"]
+    assert len({c["threadId"] or c["threadIdForNew"] for c in calls(h)}) == 1
+
+
+def test_bridge_timeout_keeps_native_id_without_marking_the_handoff_successful(make, tmp_path):
+    h = t3_make(make, tmp_path)
+    tid = f"xmuse-{t3.room_uid(h.state)}-c1-t1"
+    plan(h, {"result": {"ok": False, "threadId": tid, "nativeId": "acp-2", "runId": "r2",
+                        "sent": True, "stopped": True, "error": "timeout; run running"}},
+         {"result": {"nativeId": "acp-2"}})
+    h.send("c1", "first task")
+    h.wait_quiet()
+    assert h.turns()[0]["state"] == "failed"
+    assert h.q("select vendor_session,native_id from sessions where agent_id='c1' and state='current'") == [
+        {"vendor_session": tid, "native_id": "acp-2"}]
+    assert h.q("select state from deliveries where recipient='c1' and turn_id=1") == [{"state": "failed"}]
+    assert len(calls(h)) == 1
+    h.send("c1", "new independent task")
+    h.wait_quiet()
+    assert calls(h)[1]["threadId"] == tid
+    assert h.turns()[1]["state"] == "succeeded"

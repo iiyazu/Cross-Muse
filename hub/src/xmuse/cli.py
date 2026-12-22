@@ -395,6 +395,7 @@ def main(argv=None) -> None:
     ap.add_argument("--ws", type=Path, help="workspace (default: search upward from cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
+    p.add_argument("--milestones", action="store_true", help="enable verified step dependencies for this room")
     p.add_argument("workspace", type=Path)
     p = sub.add_parser("agent")
     p.add_argument("action", choices=["add", "list", "remove", "release"])  # remove: take a member out of the room;
@@ -412,6 +413,9 @@ def main(argv=None) -> None:
                                             "workspace root (claude: one member per directory)")
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                    help="--vendor claude headless: passed to claude --effort; ignored for other vendors")
+    from .adapters.t3 import REASONING_EFFORTS
+    p.add_argument("--t3-reasoning-effort", choices=REASONING_EFFORTS,
+                   help="explicit Codex reasoning effort for a --vendor t3 seat")
     p.add_argument("--extra-mcp", type=Path, help="dsh / opencode headless: JSON file with a list of extra stdio MCP "
                                                   'servers [{"name", "command", "args", "env"}] (dsh run overlay, '
                                                   "opencode instance config)")
@@ -520,12 +524,12 @@ def main(argv=None) -> None:
         sys.exit(doctor.report(doctor.run(doctor.find_state(a.ws))))
     if a.cmd == "init":
         from .init import init
-        print(f"state: {init(a.workspace)}")
+        print(f"state: {init(a.workspace, milestones=a.milestones)}")
         return
     if a.cmd == "hub" and a.action == "run":
         from .server import Hub
         logging.basicConfig(level=logging.INFO)  # hub service process only: stderr is hub.log (memoryos-call lines)
-        st = Path(os.environ["XMUSE_STATE"])
+        st = config.find_state(a.ws)
         try:
             hub = Hub(st)
         except hublock.HubLocked as e:
@@ -564,6 +568,8 @@ def main(argv=None) -> None:
             st["cwd"] = str(a.cwd)
         if a.effort:
             st["effort"] = a.effort
+        if a.t3_reasoning_effort:
+            st["t3_reasoning_effort"] = a.t3_reasoning_effort
         agent = add_agent(state, a.id, a.vendor, a.model, a.role, st or None, a.description)
         if a.allow:
             conn = db.connect(state / "hub.db")

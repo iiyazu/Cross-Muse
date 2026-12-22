@@ -156,7 +156,7 @@
  },
  {
   "name": "xmuse_thread",
-  "description": "Read a thread's recent messages, or search it with `query`.",
+  "description": "Read-only lookup of an authorized thread's chat history (including earlier passive or already-read messages); filter with `query` or paginate older messages with `before`.",
   "inputSchema": {
    "type": "object",
    "required": [
@@ -173,7 +173,11 @@
     },
     "limit": {
      "type": "integer",
-     "description": "default 20"
+     "description": "default 20 (max 200)"
+    },
+    "before": {
+     "type": "integer",
+     "description": "return messages with id < before for older history"
     }
    }
   }

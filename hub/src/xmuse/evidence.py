@@ -38,6 +38,8 @@ class Call:
     failed: bool = False     # the tool itself reported an error
     output: str = ""
     partial: bool = False    # the log holds only part of the output, or none of it (T3 withholds or truncates it)
+    native_exit: bool = False  # structured provider exitCode; not inferred from program stdout
+    artifact_hashes: dict[str, str] | None = None  # independent host verifier only
 
 
 # ---- reading a turn's log -------------------------------------------------------------------------------------
@@ -176,11 +178,15 @@ def t3_bridge(lines) -> list[Call] | None:
         typ, st = it.get("type"), it.get("status")
         if typ == "command_execution":
             cmd, out = str(it.get("input") or ""), str(it.get("output") or "")
-            code = it.get("exitCode") if isinstance(it.get("exitCode"), int) and not isinstance(it.get("exitCode"), bool) \
-                else _exit_in(out)
+            raw_exit = it.get("exitCode")
+            # T3 also emits its own successful workspace setup as a command_execution.
+            setup = "native-item:workspace-preparation%3A" in str(it.get("id", ""))
+            native_exit = type(raw_exit) is int and not setup
+            code = raw_exit if native_exit else _exit_in(out)  # legacy xmuse_done keeps textual fallback
             failed = st != "completed" or bool(it.get("outputIndicatesFailure"))
-            partial = bool(it.get("outputTruncated")) or (not out and bool(it.get("outputOmitted")))
-            calls.append(Call("shell", cmd, exit=code, failed=failed, output=out, partial=partial))
+            partial = bool(it.get("outputTruncated")) or bool(it.get("outputOmitted"))
+            calls.append(Call("shell", cmd, exit=code, failed=failed, output=out, partial=partial,
+                              native_exit=native_exit))
         elif typ == "file_change":
             failed = st != "completed"
             changes = [c for c in (it.get("changes") or []) if isinstance(c, dict) and isinstance(c.get("path"), str)]
@@ -208,6 +214,11 @@ def calls_of(conn, turn: dict | None) -> list[Call] | None:
                 return None
             with f.open(encoding="utf-8", errors="replace") as fh:
                 return claude(fh, turn["started_at"] - 1)
+        if turn["adapter"] == "native_milestone":
+            return [Call("shell", r["command"], exit=r["exit_code"], failed=not r["complete"],
+                         partial=not r["complete"], native_exit=type(r["exit_code"]) is int,
+                         artifact_hashes=json.loads(r["hashes"])) for r in db.rows(conn.execute(
+                             "select * from native_milestone_receipts where turn_id=? order by id", (turn["id"],)))]
         parse = {"claude_resume": claude, "opencode": opencode, "dsh": dsh, "t3_bridge": t3_bridge}.get(turn["adapter"])
         state = _state_dir(conn)
         f = state and state / "runs" / f"turn-{turn['id']}.jsonl"

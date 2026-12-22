@@ -144,7 +144,7 @@ def sync_member_dirs(ws: Path, state: Path, cfg: dict) -> None:
             sync_member_dir(ws, Path(c), state, cfg)
 
 
-def init(ws: Path) -> Path:
+def init(ws: Path, *, milestones: bool = False) -> Path:
     ws = ws.resolve()
     if config.is_home(ws):
         raise SystemExit(f"{ws} is a home folder: its .claude/ is your own Claude Code configuration. "
@@ -160,6 +160,12 @@ def init(ws: Path) -> Path:
             any(ws.glob("*.py")) or any(ws.glob("*/*.py"))
         cfg.write_text(json.dumps({"workspace": str(ws),
                                    "claude_allow": CLAUDE_ALLOW + (PYTHON_ALLOW if python else [])}, indent=2), encoding="utf-8")
+    if milestones:
+        current = json.loads(cfg.read_text(encoding="utf-8"))
+        if not config.info_on(current):
+            raise SystemExit("--milestones requires the room information layer")
+        if not current.get("milestones"):
+            cfg.write_text(json.dumps({**current, "milestones": True}, indent=2), encoding="utf-8")
     if not (state / "tokens" / "_admin").exists():
         _token(state, config.HUMAN)
     (ws / ".xmuse.json").write_text(json.dumps({"state": str(state)}) + "\n", encoding="utf-8")
@@ -210,6 +216,9 @@ def add_agent(state: Path, agent_id: str, vendor: str, model: str | None = None,
     cfg = config.load(state)
     ws = Path(cfg["workspace"])
     settings = dict(settings or {})
+    effort = settings.get("t3_reasoning_effort")
+    if effort is not None and (vendor != "t3" or effort not in t3.REASONING_EFFORTS):
+        raise SystemExit("--t3-reasoning-effort requires --vendor t3 and a supported Codex effort")
     if "cwd" in settings and vendor not in ("claude", "opencode", "dsh", "agy", "t3"):
         raise SystemExit("--cwd is only for member agents (claude, opencode, dsh, agy, t3)")
     if settings.get("effort") and vendor != "claude":

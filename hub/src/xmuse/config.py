@@ -19,6 +19,7 @@ DEFAULTS = {
     # T14 master switch (team group T-plain): off = only kind=message. No decision/assumption/question/handoff entries,
     # no injection, no scope or question routing, no dependency wake; tools and prompts no longer offer them.
     "info_layer": "on",
+    "milestones": False,             # opt-in local handoff prototype; T3 must refresh its tool manifest
     "review_gate": True,             # done next=none is handed to a member with role "reviewer" first (evidence.py)
     "stall_notice": True,            # a turn that ends with handoffs unreturned notifies the assigner (stall.py)
     "preset_tick": 2.0,             # seconds between checks of a running orchestration preset (preset.py)

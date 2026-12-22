@@ -19,7 +19,7 @@ use; this adapter runs it once per turn. Two ways for the member to reach xmuse 
 - A run that may have outlived its turn (hub timeout, a bridge that failed after sending, a hub restart) is
   force-stopped in T3, so no run keeps working, and speaking as the member, without a turn.
 - The watermark follows the vendor session inside the T3 thread: when T3 reports a different native session for
-  the thread, the next wake sends the full snapshot again (sink.compacted).
+  the thread, the engine resets the watermark and sends a full snapshot on the next wake.
 
 Configuration (config.json "t3"): port, token_file (a T3 bearer token with orchestration:read/operate scopes,
 from `t3 auth session issue`), bridge (path to xmuse-bridge.ts in the T3 checkout), node (a Node new enough
@@ -29,6 +29,7 @@ tools ("t3mcp" | "project", default "t3mcp").
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -55,7 +56,63 @@ TOOLS_MODES = ("t3mcp", "project")
 # The bridge that can bind a thread (F2a) has its turn logic in a sibling module; the 1b bridge is one file. Checking
 # the sibling's presence tells the two apart without reading the bridge (a comment in it may mention bindThread).
 BIND_MODULE = "xmuse-bridge-start.ts"
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 APPROVAL_DECISIONS = {"once": "accept", "always": "acceptAlways", "reject": "decline"}
+PUBLIC_PROGRESS_KINDS = frozenset(
+    ("thinking", "inspect", "command", "file_change", "search", "tool", "approval", "plan", "status", "error")
+)
+PUBLIC_PROGRESS_STATUSES = frozenset(("in_progress", "completed", "failed", "interrupted", "declined"))
+_REDACT_PATTERNS = (
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"\bBasic\s+[A-Za-z0-9+/=]+", re.I), "Basic [REDACTED]"),
+    (re.compile(r"\b(Authorization\s*:\s*)[^\r\n;,]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
+    (re.compile(
+        r"\b([A-Za-z0-9_]*(?:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE|PRIVATE_KEY)[A-Za-z0-9_]*)"
+        r"\s*([=:])\s*(?:\"[^\"]*\"|'[^']*'|[^\s;,]+)", re.I), r"\1\2[REDACTED]"),
+    (re.compile(r"(?:/[^\s'\"]*)*?/tokens/[^\s'\"]+"), "[REDACTED_PATH]"),
+)
+
+
+def _redact_public_text(raw: str, max_len: int) -> str:
+    s = " ".join(str(raw or "").split())
+    for pat, repl in _REDACT_PATTERNS:
+        s = pat.sub(repl, s)
+    return s if len(s) <= max_len else s[: max_len - 1] + "…"
+
+
+def _sanitize_progress_items(raw_items) -> list[dict]:
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict] = []
+    for raw in raw_items[-12:]:
+        if not isinstance(raw, dict):
+            continue
+        iid = str(raw.get("id") or "").strip()[:120]
+        kind = str(raw.get("kind") or "").strip()
+        status = str(raw.get("status") or "").strip()
+        if not iid or kind not in PUBLIC_PROGRESS_KINDS or status not in PUBLIC_PROGRESS_STATUSES:
+            continue
+        if kind == "thinking":
+            # Defense in depth: never accept or forward any reasoning body text.
+            out.append({"id": iid, "kind": "thinking", "status": status,
+                        "label": "正在思考" if status == "in_progress" else "已思考"})
+            continue
+        label = _redact_public_text(raw.get("label") or "", 120)
+        if not label:
+            continue
+        entry: dict = {"id": iid, "kind": kind, "status": status, "label": label}
+        if raw.get("tool"):
+            entry["tool"] = _redact_public_text(raw["tool"], 64)
+        if raw.get("detail"):
+            detail = _redact_public_text(raw["detail"], 160)
+            if detail:
+                entry["detail"] = detail
+        out.append(entry)
+    return out
 
 
 class ApprovalGoneError(Exception):
@@ -137,7 +194,6 @@ class T3Headless:
     def __init__(self, sink, state: Path, cfg: dict):
         self.sink, self.state, self.cfg = sink, state, cfg
         self.runs: dict[int, dict] = {}
-        self.native: dict[str, str] = {}  # T3 thread -> vendor session last seen in it
 
     def stop_thread(self, thread_id: str, timeout: float = 15) -> dict:
         t = settings(self.cfg)
@@ -216,17 +272,38 @@ class T3Headless:
                         if obj.get("threadId"):
                             st["thread"] = str(obj["threadId"])
                         st["started"] = True
+                    elif ev == "progress" and turn_id is not None and hasattr(self.sink, "progress"):
+                        items = _sanitize_progress_items(obj.get("items"))
+                        t_count = obj.get("tools")
+                        update = {
+                            "phase": str(obj.get("phase") or "")[:32] or None,
+                            "tools": int(t_count) if isinstance(t_count, int) and not isinstance(t_count, bool) else tools,
+                            "last_tool": _redact_public_text(obj.get("lastTool") or "", 64) or None,
+                            "items": items,
+                        }
+                        self.sink.progress(turn_id, update)
                     elif ev == "turn_item" and turn_id is not None and hasattr(self.sink, "progress"):
                         tools += 1
                         it = obj.get("item") or {}
                         self.sink.progress(turn_id, {"tools": tools, "last_tool": str(it.get("type") or "")})
                     elif ev == "approval_request" and obj.get("requestId") and hasattr(self.sink, "approval"):
+                        if st is not None:
+                            st["pending"].add(str(obj["requestId"]))
                         resources = [x for x in (obj.get("prompt"), obj.get("reason")) if x]
+                        current_run = bool(obj.get("currentRun", True))
+                        req_payload = {
+                            "id": str(obj["requestId"]),
+                            "action": str(obj.get("kind") or "approval"),
+                            "resources": resources,
+                            "current_run": current_run,
+                        }
+                        if turn_id is not None and current_run:
+                            req_payload["turn_id"] = turn_id
                         self.sink.approval(agent_id, obj.get("threadId") or (st or {}).get("thread") or "",
-                                           {"id": str(obj["requestId"]),
-                                            "action": str(obj.get("kind") or "approval"),
-                                            "resources": resources})
+                                           req_payload)
                     elif ev == "approval_resolved" and obj.get("requestId") and hasattr(self.sink, "approval_resolved"):
+                        if st is not None:
+                            st["pending"].discard(str(obj["requestId"]))
                         self.sink.approval_resolved(str(obj["requestId"]),
                                                     str(obj.get("decision") or obj.get("status") or "resolved"))
                 else:
@@ -271,6 +348,17 @@ class T3Headless:
                 "messageId": f"xmuse-{uid}-turn-{spec.turn_id}", "text": spec.prompt, "timeoutSec": int(t["timeout"]),
                 "warmup": (WARMUP if spec.session is None and instance.startswith("antigravity") and not mcp
                            else None)}
+        if a := spec.invocation:
+            expected = {"threadId": spec.session, "agentId": spec.agent["id"], "instanceId": instance,
+                        "xmuseThreadId": spec.thread, "cwd": str(spec.cwd)}
+            if not mcp or not spec.session or any(a["binding"].get(k) != v for k, v in expected.items()):
+                raise ValueError("T3 invocation needs the original room, thread, provider and workspace")
+            req["invocation"] = {k: a[k] for k in ("kind", "name", "nativeId")}
+        effort = db.settings(spec.agent).get("t3_reasoning_effort")
+        if effort is not None:
+            if effort not in REASONING_EFFORTS:
+                raise ValueError("invalid t3_reasoning_effort")
+            req["reasoningEffort"] = effort
         if mcp:  # the bridge binds the thread before it opens one or sends anything, every turn (a lost binding heals)
             req["bind"] = {"state": str(self.state), "agentId": spec.agent["id"], "roomUid": uid,
                            "xmuseThreadId": spec.thread or ""}
@@ -303,8 +391,9 @@ class T3Headless:
     def start(self, spec: TurnSpec) -> dict:
         # Track the deterministic thread id even on a member's first turn so interrupt() can forceStopThread in T3.
         st = self.runs[spec.turn_id] = {"stop": threading.Event(), "thread": _thread_id(self.state, spec),
-                                        "started": False}
-        threading.Thread(target=self._turn, args=(spec, st), daemon=True).start()
+                                        "started": False, "pending": set()}
+        st["worker"] = threading.Thread(target=self._turn, args=(spec, st), daemon=True)
+        st["worker"].start()
         return {"handle": spec.session}
 
     def _turn(self, spec: TurnSpec, st: dict) -> None:
@@ -316,30 +405,28 @@ class T3Headless:
                 res = self.bridge(req, req["timeoutSec"] + 60, st, spec.run_log, spec.turn_id, spec.agent["id"])
             except Exception as e:  # noqa: BLE001 - a bridge that cannot start still ends the turn
                 res = {"ok": False, "error": f"bridge failed: {e}"}
-            self.runs.pop(spec.turn_id, None)
             thread = res.get("threadId") or (st.get("thread") if st.get("started") else None) or spec.session
             usage = usage_of(res, slug) if res.get("ok") else Usage(model=slug)
             native = res.get("nativeId")
-            compacted = bool(res.get("compacted"))
-            if thread and native:
-                seen = self.native.get(thread)
-                self.native[thread] = native
-                if seen is not None and seen != native:  # T3 moved the thread to another vendor session
-                    compacted = True
-            if thread and compacted:
+            if thread and res.get("compacted"):
                 self.sink.compacted(thread)
             reply = res.get("reply")
+            # Drain the bridge's last events before stopping. Keep the turn active until the stop
+            # returns so a delayed forceStopThread cannot cancel a follow-up on this same thread.
+            stopped = res.get("stopped", False)
             if st["stop"].is_set():
+                if not stopped:
+                    stopped = self.stop_thread(st["thread"]).get("ok")
                 end = TurnEnd(spec.turn_id, "interrupted", thread, usage, "interrupted by hub", reply=reply)
             elif not res.get("ok"):
                 err = res.get("error") or "bridge failed"
-                fresh = spec.session is not None and any(s in err for s in TERMINAL_FRESH)
+                fresh = not spec.invocation and spec.session is not None and any(s in err for s in TERMINAL_FRESH)
                 if res.get("sent") and not res.get("stopped") and not fresh:
                     # the launch or dispatch went out and the bridge could not stop it (e.g. its socket dropped):
                     # stop it over a fresh connection, or the run keeps working without a turn
                     target = res.get("threadId") or st.get("thread")
                     if target:
-                        self.stop_thread(target)
+                        stopped = self.stop_thread(target).get("ok")
                 end = TurnEnd(spec.turn_id, "failed", None if fresh else thread, usage, err,
                               requeue="fresh" if fresh else None)
             elif res.get("status") == "succeeded":
@@ -348,26 +435,27 @@ class T3Headless:
                 detail = f": {res['runError']}" if res.get("runError") else ""
                 end = TurnEnd(spec.turn_id, res.get("status") or "failed", thread, usage,
                               f"T3 run {res.get('runStatus')}{detail}", reply=reply)
+            if isinstance(native, str) and native and end.session:
+                end.native_id = native
+            if stopped:
+                for request_id in st["pending"]:
+                    self.sink.approval_resolved(request_id, "expired")
         except Exception as e:  # noqa: BLE001 - never leave a turn stuck in running
-            self.runs.pop(spec.turn_id, None)
             end = TurnEnd(spec.turn_id, "failed", spec.session, Usage(model=slug), f"t3 turn finalization error: {e}")
+        finally:
+            self.runs.pop(spec.turn_id, None)
         self.sink.turn_ended(end)
 
     def interrupt(self, turn_id: int) -> threading.Thread | None:
-        """Stop the turn: kill its bridge and force-stop its T3 thread in the background. Returns that background
-        thread (close() joins them)."""
+        """Kill the bridge. The turn worker force-stops T3 and closes its pending approvals."""
         st = self.runs.get(turn_id)
         if not st:
             return None
         st["stop"].set()
-        stopper = None
-        if st.get("thread"):
-            stopper = threading.Thread(target=self.stop_thread, args=(st["thread"], 15), daemon=True)
-            stopper.start()
         p = st.get("p")
         if p is not None and p.poll() is None:
             p.kill()
-        return stopper
+        return st["worker"]
 
 
 def _merge_json(path: Path, update) -> None:

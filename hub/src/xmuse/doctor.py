@@ -458,6 +458,9 @@ def schema_drift(state: Path, bridge: Path) -> str | None:
     theirs = generated_tools(gen)
     mine = {t["name"]: list((t.get("inputSchema") or {}).get("required") or [])
             for t in json.loads((state / "tools.json").read_text(encoding="utf-8")) if t["name"] not in NOT_IN_T3}
+    # The T3 manifest is shared across rooms. The hub authorizes this optional tool per room.
+    if "xmuse_dependency" not in mine:
+        theirs.pop("xmuse_dependency", None)
     diffs = [f"only in the hub: {n}" for n in sorted(mine.keys() - theirs.keys())]
     diffs += [f"only in the fork: {n}" for n in sorted(theirs.keys() - mine.keys())]
     diffs += [f"{n} requires {mine[n]} in the hub, {theirs[n]} in the fork"

@@ -209,11 +209,16 @@ def test_send_dedupes_across_resumed_turns(make, monkeypatch):
     assert m4["duplicate"] is True and m4["id"] == m3["id"]
 
 
-def test_wake_all_wakes_every_agent_member_but_the_sender(make):
+def test_wake_all_wakes_structured_messages_while_ordinary_group_messages_stay_passive(make):
     h = make([("claude-1", "claude"), ("claude-2", "claude"), ("claude-3", "claude")], wake="all")
     h.hub.engine.drivers["claude"].headless.bin = "/bin/true"
-    assert h.send("#g", "hello")["woken"] == ["claude-1", "claude-2", "claude-3"]
-    r = h.tool("claude-1", "xmuse_send", to="#g", body="hi all")["result"]
+    # Ordinary human and agent group messages stay passive without explicit @mentions, even under wake="all".
+    assert h.send("#g", "hello")["woken"] == []
+    assert h.send("#g", "ping @claude-2", mentions=["claude-2"])["woken"] == ["claude-2"]
+    assert h.tool("claude-1", "xmuse_send", to="#g", body="hi all")["result"]["woken"] == []
+    assert h.tool("claude-1", "xmuse_send", to="#g", body="ping @claude-3", mentions=["claude-3"])["result"]["woken"] == ["claude-3"]
+    # Structured group entries (e.g. question) keep wake="all" routing.
+    r = h.tool("claude-1", "xmuse_send", to="#g", body="which schema?", kind="question")["result"]
     assert r["woken"] == ["claude-2", "claude-3"]
 
 
