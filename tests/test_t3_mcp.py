@@ -428,7 +428,7 @@ def test_t3_room_verified_dependency_resumes_only_the_consumer(make, tmp_path):
     h = t3_make(make, tmp_path, agents=(("reader", "t3"), ("maker", "t3"), ("observer", "t3")), milestones=True)
     _, issued = call(h, "POST", "/v1/operator", {"client": "t3"}, key=h.key())
     operator = issued["operator_token"]
-    digest = sha256(b"unit=ms").hexdigest()
+    digest, digest2 = (sha256(facts).hexdigest() for facts in (b"unit=ms", b"unit=ms; rounded"))
     command = "grep -Fx unit=ms contract.txt"
 
     def dep(action, **args):
@@ -445,18 +445,19 @@ def test_t3_room_verified_dependency_resumes_only_the_consumer(make, tmp_path):
               dep("publish", key="units", version=1, facts="unit=ms", test=command), events=proof, pause=0.25),
          turn("reader", dep("pull", step="convert"), dep("adopt", step="convert", version=1, digest=digest)),
          turn("maker", dep("publish", key="units", version=2, facts="unit=ms; rounded", test=command),
-              events=proof, pause=0.25))
-    for who, expected in [("reader", "unclaimed"), ("maker", "adopted"), ("maker", "review")]:
+              events=proof, pause=0.25),
+         turn("reader", dep("adopt", step="convert", version=2, digest=digest2)))
+    # The need wakes its idle candidate, whose artifact wakes the reader; so does the revision of an adopted artifact.
+    for who, version, sha in [("reader", 1, digest), ("maker", 2, digest2)]:
         assert act(h, operator, act="say", to="#room", text="checkpoint", mentions=[who])[0] == 200
         h.wait_quiet()
         step, = view(h, operator)[1]["dependencies"]
-        assert step["status"] == expected
+        assert step["status"] == "adopted" and step["digest"] == sha
+        assert step["adopted"] == step["version"] == version
         assert "private request" not in str(step) and "unit=ms" not in str(step)
-        if expected == "adopted":
-            assert step["digest"] == digest and step["adopted"] == step["version"] == 1
-    assert step["adopted"] == 1 and step["version"] == 2
-    assert [t["agent_id"] for t in h.turns()] == ["reader", "maker", "reader", "maker"]
-    initial, producer, resumed, revised = calls(h)
+    assert [t["agent_id"] for t in h.turns()] == ["reader", "maker", "reader", "maker", "reader"]
+    initial, producer, resumed, revised, reviewed = [c for c in calls(h) if "action" not in c]
+    assert "private request" in producer["text"] and "units v2" in reviewed["text"]
     assert resumed["threadId"] == initial["threadIdForNew"] and resumed["bind"] == initial["bind"]
     assert "unit=ms" in resumed["text"] and digest in resumed["text"]
     assert revised["threadId"] == producer["threadIdForNew"]

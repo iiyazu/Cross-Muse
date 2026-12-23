@@ -73,7 +73,7 @@ def render(conn, cfg: dict, agent: dict, wake_msgs: list[dict], session_id: int 
                         mode="none", tokens=0)
     parts = [p for p in (f(x) for f in (relay, identity, brief, wip, alignment, audits, messages, passive, share.hints))
              if p]
-    dep_context = (milestone.context(conn, agent["id"], wake_msgs)
+    dep_context = (milestone.context(conn, agent["id"], [*wake_msgs, *thread_passive])
                    if info_on(cfg) and cfg.get("milestones") else "")
     if dep_context:
         parts.insert(0, dep_context)
@@ -207,7 +207,9 @@ def relay(x) -> str:
     text = RELAY + " " + hint if hint else RELAY
     if info_on(x.cfg) and x.cfg.get("milestones"):
         text += (" Use xmuse_dependency in the current thread for intermediate facts. State a need or wait for a "
-                 "known producer. A candidate invitation is passive. Claim from requests and publish only after "
+                 "known producer. A line starting with [xmuse] that arrives while you work is the hub passing on a "
+                 "teammate's need or a new artifact: your task goes on, handle it at your next safe point. "
+                 "Claim from requests and publish only after "
                  "the exact test passes in this turn. Pull before use and adopt the exact version and digest. "
                  "Check again before integration and review changed assumptions.")
     return text

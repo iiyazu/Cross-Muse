@@ -90,6 +90,7 @@ TOOLS_MODES = ("t3mcp", "project")
 # The bridge that can bind a thread (F2a) has its turn logic in a sibling module; the 1b bridge is one file. Checking
 # the sibling's presence tells the two apart without reading the bridge (a comment in it may mention bindThread).
 BIND_MODULE = "xmuse-bridge-start.ts"
+NOTE_MODULE = "xmuse-bridge-note.ts"  # likewise: an older bridge would read action "note" as a turn to start
 REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 APPROVAL_DECISIONS = {"once": "accept", "always": "acceptAlways", "reject": "decline"}
 PUBLIC_PROGRESS_KINDS = frozenset(
@@ -510,6 +511,21 @@ class T3Headless:
         finally:
             self.runs.pop(spec.turn_id, None)
         self.sink.turn_ended(end)
+
+    def interject(self, turn_id: int, note_id: int, text: str) -> str | None:
+        """Say one short text into the T3 run of a turn; it goes on with its task. Returns None once T3 has taken it,
+        else why not. The bridge never restarts or interrupts the run for it, and waits while the run is starting."""
+        st, t = self.runs.get(turn_id), settings(self.cfg)
+        if not st or st["stop"].is_set():
+            return "the turn is over"
+        if not t.get("bridge") or not (Path(t["bridge"]).parent / NOTE_MODULE).is_file():
+            return "this T3 bridge cannot say notes"
+        uid = room_uid(self.state)
+        res = self.bridge({"action": "note", "port": t["port"], "tokenFile": str(t["token_file"]),
+                           "threadId": st["thread"], "turnMessageId": f"xmuse-{uid}-turn-{turn_id}",
+                           "commandId": f"xmuse:{uid}:note:{note_id}", "messageId": f"xmuse-{uid}-note-{note_id}",
+                           "text": text, "timeoutSec": 60}, 75)
+        return None if res.get("ok") else str(res.get("error") or "T3 did not take it")
 
     def interrupt(self, turn_id: int) -> threading.Thread | None:
         """Kill the bridge. The turn worker force-stops T3 and closes its pending approvals."""

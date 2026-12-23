@@ -20,6 +20,8 @@ DEFAULTS = {
     # no injection, no scope or question routing, no dependency wake; tools and prompts no longer offer them.
     "info_layer": "on",
     "milestones": False,             # opt-in local handoff prototype; T3 must refresh its tool manifest
+    "interject": True,               # say a new need or artifact into the teammate's running turn (engine._say_notes);
+                                     # off: it is delivered when that turn ends
     "review_gate": True,             # done next=none is handed to a member with role "reviewer" first (evidence.py)
     "stall_notice": True,            # a turn that ends with handoffs unreturned notifies the assigner (stall.py)
     "preset_tick": 2.0,             # seconds between checks of a running orchestration preset (preset.py)

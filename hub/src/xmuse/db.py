@@ -145,6 +145,14 @@ create table if not exists milestone_adoptions(
   thread_id text not null, consumer text not null, step text not null, version integer not null,
   digest text not null, assumption text not null, turn_id integer not null,
   primary key(thread_id, consumer, step, version));
+-- One short line for a teammate about a dependency (milestone.py). It is said into the teammate's running turn; what
+-- that turn leaves open, and what finds no turn running, becomes an ordinary delivery (message_id).
+create table if not exists milestone_notes(
+  id integer primary key, kind text not null,  -- need | wait | ready | revised
+  thread_id text not null, recipient text not null, consumer text not null, step text not null, version integer,
+  text text not null, source_turn integer not null, turn_id integer, created_at real not null,
+  sent_at real, error text, settled_at real, message_id integer unique);
+create index if not exists milestone_notes_turn on milestone_notes(turn_id);
 create table if not exists meta(key text primary key, value text not null);  -- view_version
 create table if not exists share_marks(      -- user DMs released for sharing (T3, share.py); target '' = to anyone
   message_id integer not null, target text not null default '', created_at real not null,

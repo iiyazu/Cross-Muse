@@ -21,7 +21,7 @@ from pathlib import Path
 home = Path(os.environ["HOME"]) / "fake-t3"
 home.mkdir(parents=True, exist_ok=True)
 req = json.loads(sys.stdin.read())
-if req.get("action") in ("stop", "approve", "unbind"):
+if req.get("action") in ("stop", "approve", "unbind", "note"):
     with (home / "calls.jsonl").open("a") as f:
         f.write(json.dumps(req) + "\n")
     if req["action"] == "stop":
@@ -29,6 +29,11 @@ if req.get("action") in ("stop", "approve", "unbind"):
         sys.exit(0)
     if req["action"] == "unbind":
         print(json.dumps({"ok": True, "threadId": req["threadId"], "unbound": True}), flush=True)
+        sys.exit(0)
+    if req["action"] == "note":  # $HOME/fake-t3/note-result.json overrides the answer
+        refusal = home / "note-result.json"
+        print(refusal.read_text() if refusal.exists() else json.dumps({"ok": True, "threadId": req["threadId"]}),
+              flush=True)
         sys.exit(0)
     override = home / "approve-result.json"
     if override.exists():

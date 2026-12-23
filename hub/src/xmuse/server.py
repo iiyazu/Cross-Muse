@@ -167,8 +167,7 @@ class Hub:
                     **({"duplicate": True} if out.get("duplicate") else {})}
         if name == "xmuse_dependency":
             out = milestone.act(conn, agent, args)
-            if out.get("released"):
-                self.engine.kick()
+            self.engine.kick()  # a released step wakes its consumer; a new note is said or delivered
             return out
         if name == "xmuse_inbox":
             return mail.inbox(conn, agent, args.get("unread_only", True))

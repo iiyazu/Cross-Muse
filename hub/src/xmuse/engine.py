@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import align, db, dispatch, mail, memoryos, overlap, stall, wakepack
+from . import align, db, dispatch, mail, memoryos, milestone, overlap, stall, wakepack
 from . import compact
 from .adapters.base import TurnEnd, TurnSpec
 from .adapters.opencode import auto_decision, names_runner
@@ -171,6 +171,7 @@ class Engine:
     def _on_kick(self) -> None:
         refresh_config(self.state, self.cfg)  # hourly caps stay tunable while running
         conn = self.db()
+        self._say_notes(conn)
         dispatch.tick(conn, self.cfg)  # the host's batches that are due (timeouts included: sweeps kick too)
         for agent in db.rows(conn.execute("select * from agents where paused=0 and coalesce(paused_until, 0)<=? order by id",
                                           (db.now(),))):
@@ -179,6 +180,32 @@ class Engine:
         self._compact_tick(conn)
         if self.otel_kick is not None:  # OTel export rides the same wakeups (plus its own interval); kick only
             self.otel_kick()
+
+    def _say_notes(self, conn) -> None:
+        """Say new dependency notes into the turns that run now (milestone.py), the way a person adds a sentence to an
+        agent at work. Nothing waits for the answer: a note that does not get through, or that a vendor cannot take, is
+        settled like one the member did not act on, by a delivery when its turn ends."""
+        if not self.cfg.get("interject", True):
+            return
+        by_turn: dict[int, list[dict]] = {}
+        for n in milestone.unsaid(conn):
+            by_turn.setdefault(n["turn_id"], []).append(n)
+        for tid, notes in by_turn.items():
+            say = getattr(self.adapters.get(tid), "interject", None)
+            if say is None:
+                continue
+            conn.executemany("update milestone_notes set sent_at=? where id=?", [(db.now(), n["id"]) for n in notes])
+            threading.Thread(target=self._say, args=(say, tid, notes), daemon=True).start()
+
+    def _say(self, say, tid: int, notes: list[dict]) -> None:
+        text = "[xmuse] " + "\n".join(n["text"] for n in notes) + "\nYour current task goes on."
+        try:
+            error = say(tid, notes[0]["id"], text)
+        except Exception as e:  # noqa: BLE001 - the turn end settles it
+            error = str(e) or type(e).__name__
+        if error:
+            log.info("note %s not said into turn %s: %s", notes[0]["id"], tid, error)
+            self.db().executemany("update milestone_notes set error=? where id=?", [(error, n["id"]) for n in notes])
 
     def _compact_tick(self, conn) -> None:
         """T8c H3 auto-compact: idle sessions past the threshold get one background compaction each.
@@ -202,6 +229,7 @@ class Engine:
             conn.execute(
                 "update deliveries set state='done', updated_at=? where recipient=? and wake=1 and state='queued'"
                 " and not exists (select 1 from milestone_waits w where w.message_id=deliveries.message_id)"
+                " and not exists (select 1 from milestone_notes n where n.message_id=deliveries.message_id)"
                 " and (acked_at is not null or (read_at is not null and exists (select 1 from messages m0 join"
                 " messages r on r.thread_id=m0.thread_id where m0.id=deliveries.message_id and r.sender=?"
                 " and r.created_at>=deliveries.read_at)))", (db.now(), agent["id"], agent["id"]))
@@ -427,6 +455,7 @@ class Engine:
             else:
                 conn.execute("update deliveries set state=?, updated_at=? where turn_id=? and state='admitted'",
                              (dstate, db.now(), turn["id"]))
+            milestone.settle(conn, turn["id"], wake=end.status != "interrupted")
             conn.execute("insert or replace into usage values(?,?,?,?,?,?,?,?,?,?,?,?)",
                          (turn["id"], agent["id"], agent["vendor"], u.model or agent["model"], u.mode, u.input,
                           u.cache_read, u.cache_write, u.output, u.context, u.calls, db.now()))
@@ -731,6 +760,7 @@ class Engine:
                 else:
                     conn.execute("update deliveries set state='queued', turn_id=null where turn_id=? and state='admitted'",
                                  (t["id"],))
+                milestone.settle(conn, t["id"], wake=not action)
         for thread, member in interrupted:
             mail.notice(conn, thread, f"Hub 重启，@{member} 的原生动作结果未知。未自动重试，请先核对原线程。")
 

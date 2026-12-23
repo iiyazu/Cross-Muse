@@ -3,7 +3,8 @@
 The bridge script and its RPC helper no longer live here. The master copy is in the T3 fork:
 
 - `apps/server/scripts/xmuse-bridge.ts` (the script the hub runs once per turn; `t3.bridge` in `config.json` points at it)
-- `apps/server/scripts/xmuse-bridge-start.ts` and `apps/server/scripts/xmuse-1b-rpc.ts` (it needs both next to it)
+- `apps/server/scripts/xmuse-bridge-start.ts`, `xmuse-bridge-progress.ts`, `xmuse-bridge-note.ts` and `xmuse-1b-rpc.ts`
+  (it needs them next to it)
 
 The request fields the hub sends are listed at the top of `xmuse-bridge.ts`. With `t3.tools` = `t3mcp` (the default)
 every request carries `bind: {state, agentId, roomUid, xmuseThreadId}`, and `precheck` / `xmuse doctor` refuse a bridge
@@ -47,7 +48,6 @@ with seats named `reader` and `maker`, try these two messages in order.
 2. Once the step appears under **步骤依赖**, send
    `@maker 用 requests 查看需求，claim reader 的 convert，键名 units。运行本项目的单位契约测试，成功后以原命令、必要事实和版本 1 执行 publish。`
 
-A candidate invitation is passive. A running producer can check requests at a safe point.
 For a known producer and key, use `wait` directly. Publication requires the latest observed
 matching command in the producer's current turn to have complete, successful native exit
 metadata. A pending permission, partial result, workspace setup item or success text alone
@@ -56,10 +56,25 @@ in that same turn. A duplicate version with the same facts and command releases 
 
 The first verified version queues only the waiting consumer, subject to pause and chain state.
 Reading does not count as adoption. A later version marks an older adoption **需复核**. At
-integration, check the used version and pull again if stale. A revision does not launch another
-turn automatically. The SHA-256 shown in the operator sidebar covers the exact UTF-8 facts.
+integration, check the used version and pull again if stale. The SHA-256 shown in the operator sidebar covers the exact UTF-8 facts.
 It does not attest the current working tree or establish that the test proves the stated facts.
 Raw facts, commands and assumptions stay out of the dependency panel.
+
+#### Telling a member that is already working
+
+The Hub tells the other side at once when a need names a candidate, a `wait` names its producer, an awaited artifact
+is published, or a later version of an artifact comes out after its consumer went ahead on an older one.
+
+- The recipient runs in this thread: the Hub says one short line into that turn (T3's active steering). The line names
+  the teammate, the step and the `xmuse_dependency` action that fetches the rest. It carries no facts or commands, and
+  of a need only the first 140 characters. The member reads it after the tool call it is in; its task goes on.
+- It does not run in this thread, or its turn ends without acting on the line (or T3 could not take it): an ordinary
+  delivery wakes it, in this thread and on the chain of the turn that caused it. A turn that somebody stopped leaves
+  the line as unread mail instead.
+
+T3 takes such a line only into the turn it is for. It never interrupts, restarts or starts a turn for one, and refuses
+where a provider could only do that. Set `interject` to `false` in `config.json` to have every line wait for the end
+of the turn. What was said, when, and why not is in `milestone_notes` of `hub.db`.
 
 The Hub keeps the T3 thread in `sessions.vendor_session` and the last observed provider ID in
 `sessions.native_id`. Missing IDs preserve the prior value. A changed provider ID clears the
