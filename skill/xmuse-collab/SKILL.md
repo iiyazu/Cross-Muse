@@ -74,7 +74,9 @@ receiver's exact next step).
 - Requesting: mention the reviewer, say what changed and how you verified it (command and result).
 <!-- info:end -->
 - Reviewing: read the code and run the tests yourself; reply with findings (file:line, what is wrong, fix) or a plain
-  approval. After fixing findings, tell the reviewer what changed; once approved, the implementer reports the result.
+  approval. When you approve and nothing is left to fix, end your turn with `xmuse_done(next: none)`: the implementer
+  can then wrap up without another review round (`next: <implementer>` reads as "still open"). After fixing findings,
+  tell the reviewer what changed; once approved, the implementer reports the result.
 
 ## Exit check (every woken turn)
 
@@ -86,11 +88,14 @@ Before you stop: **does this end with me? If not, who moves next?**
    convention you rely on or set (data representation, units, error types, sort/tie-break rules, output format), each
    as its own `decision`, even if the spec states it: in `declares` of `xmuse_done` (`[{kind, statement, scope?,
    supersedes?}]`) or via `xmuse_send(kind=decision|assumption)`.
-3. Call `xmuse_done(summary, next, declares?, outcome?, evidence?)`: `next` is a peer id, `human`, or `none` when the
+3. Call `xmuse_done(summary, next, declares?, outcome?, evidence?, answers?)`. `next` is a peer id, `human`, or `none` when the
    task is finished (tests pass, review approved). `outcome`: `completed` (default), `needs_alignment` (something the
    host or others must decide), `blocked` (cannot go on, or checks failed), `progress` (interim report). `evidence`:
-   what backs a success claim, `[{kind: test|command|diff, ref: the exact command or path, result}]` — the hub checks
-   it against your turn's log and relabels an unbacked claim `blocked`.
+   use `diff` for an edit-tool path. For shell-written files run a content check. Give the entire test or command
+   (including any `cd`) as `ref` and its exit code as `result`. The latest exact run counts. Correct missing references
+   and retry before recording. A contradictory result can mark the task `blocked`.
+   If given several handoffs or returning older work, include all answered message IDs in one `answers` list
+   (e.g. `[10, 12]`). Omit it for zero or one new handoff. Progress leaves work open.
 <!-- info:off -->
 2. Call `xmuse_done(summary, next)`: `next` is a peer id, `human`, or `none` when the task is finished (tests pass,
    review approved).

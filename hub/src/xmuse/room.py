@@ -20,16 +20,18 @@ from pathlib import Path, PureWindowsPath
 
 from . import align, auth, config, db, dispatch, evidence, mail, share
 from . import threads as groups
+from .adapters import t3
 from .auth import digest
 from .config import HUMAN, VIA_CLI
 from .tools import ToolError
 
-VENDORS = ("claude", "opencode", "dsh", "agy")
+VENDORS = ("claude", "opencode", "dsh", "agy", "t3")
 TIMELINE_N = 50
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I/L: read aloud and typed by hand
 MEMBER_ACTS = {"say", "ack"}
-ACTS = {"say", "ack", "approve", "invite", "remove", "pause", "resume", "transfer_host", "align", "share_mark",
-        "member_add", "member_edit", "wake_host", "promote", "read", "brief", "compact", "stop", "retract", "models"}
+ACTS = {"invoke", "say", "ack", "approve", "invite", "remove", "pause", "resume", "transfer_host", "align", "share_mark",
+        "member_add", "member_edit", "wake_host", "promote", "read", "brief", "compact", "stop", "retract", "models",
+        "permission"}
 ACTS |= groups.ACTS  # T2 private groups
 
 
@@ -43,8 +45,9 @@ class ApiError(Exception):
 
 @dataclass
 class Principal:
-    kind: str             # member | operator | admin
-    member: str | None    # the member it belongs to (None: admin)
+    kind: str                  # member | operator | admin
+    member: str | None         # the member it belongs to (None: admin or standalone operator)
+    client: str | None = None  # standalone operator client name, e.g. "t3" (None: member-bound or admin/member)
 
     @property
     def reader(self) -> str:
@@ -64,9 +67,14 @@ def principal(conn, key: bytes, admin_digest: str, header: str | None) -> Princi
     if c["kind"] == "member":
         r = conn.execute("select id from agents where token_digest=? and removed=0", (d,)).fetchone()
         return Principal("member", r[0]) if r and r[0] == c["sub"] else None
-    r = conn.execute("select o.member_id from operators o join agents a on a.id=o.member_id"
-                     " where o.token_digest=? and a.removed=0", (d,)).fetchone()
-    return Principal("operator", r[0]) if r and r[0] == c["sub"] else None
+    r = conn.execute("select o.member_id, o.client, a.removed from operators o"
+                     " left join agents a on a.id=o.member_id"
+                     " where o.token_digest=?", (d,)).fetchone()
+    if not r:
+        return None
+    if r[0] is None:
+        return Principal("operator", None, r[1]) if c["sub"] == HUMAN else None
+    return Principal("operator", r[0], r[1]) if r[2] == 0 and r[0] == c["sub"] else None
 
 
 # ---- room row and version ---------------------------------------------------------------------------------
@@ -90,8 +98,11 @@ def room_id(ws: Path) -> str:
 
 def fingerprint(conn) -> tuple:
     """Everything a sidebar shows, cheaply: changes in any of these change the view."""
-    one = lambda sql: tuple(conn.execute(sql).fetchone())  # noqa: E731
+    one = lambda sql: tuple(r) if (r := conn.execute(sql).fetchone()) is not None else ()  # noqa: E731
     return (one("select max(id) from messages"),
+            # Append-only dependency records can change without sending a chat message.
+            one("select (select max(rowid) from milestone_needs), (select max(rowid) from milestone_waits),"
+                " (select max(rowid) from milestones), (select max(rowid) from milestone_adoptions)"),
             one("select count(*), max(updated_at), total(read_at), total(acked_at) from deliveries"),
             # bound or not (it makes a member online), never which session: sessions that take a member over from each
             # other would otherwise change the view on every take, and every sidebar would redraw without pause
@@ -100,6 +111,8 @@ def fingerprint(conn) -> tuple:
             one("select max(id), group_concat(agent_id) from turns where state='running'"),
             one("select count(*), max(id) from turns"),
             one("select group_concat(agent_id || ':' || online, '|') from sessions where state='current'"),
+            one("select group_concat(s.id || ':' || s.vendor_session || ':' || s.native_id, '|') from sessions s"
+                " join agents a on a.id=s.agent_id where a.vendor='t3' and s.state='current'"),
             one("select count(*), max(updated_at) from leases"),
             one("select coalesce(max(seq), 0) from entry_events"),
             one("select group_concat(id || ':' || state, '|') from approvals"),
@@ -137,7 +150,7 @@ def _unread(conn, member: str, thread: str | None = None) -> int:
     # hub notices reach only desktop members (the coordinator relays them): left out, so unread means the same
     # for every vendor's sidebar
     sql = ("select count(*) from deliveries d join messages m on m.id=d.message_id where d.recipient=?"
-           " and d.read_at is null and d.acked_at is null and d.state != 'canceled' and m.kind != 'notice'")
+           " and d.read_at is null and d.acked_at is null and d.state not in ('blocked','canceled') and m.kind != 'notice'")
     args = [member]
     if thread:
         sql, args = sql + " and m.thread_id=?", args + [thread]
@@ -187,6 +200,14 @@ def _context(conn, agent_id: str) -> dict:
             "compacting": bool(s and s[0]), "compacted": compacted}
 
 
+def _permission(cfg: dict, a: dict) -> dict:
+    """A T3 member's permission level, whether it is its own or the room's, and what the room's is."""
+    if a["vendor"] != "t3":
+        return {}
+    mode, source = t3.runtime_mode(cfg, a)
+    return {"permission": {"mode": mode, "source": source, "room": t3.runtime_mode(cfg, {"settings": None})[0]}}
+
+
 def members(conn, cfg: dict) -> list[dict]:
     since, out = db.now() - 3600, []
     prog = cfg.get("_progress") or {}
@@ -199,7 +220,7 @@ def members(conn, cfg: dict) -> list[dict]:
         pe = running and prog.get(running[0])
         out.append({"id": a["id"], "vendor": a["vendor"], "model": a["model"], "role": a["role"],
                     "description": a["description"], "status": _status(conn, a, online), "online": online,
-                    "paused": bool(a["paused"]), "unread": _unread(conn, a["id"]), "tokens_hour": tokens,
+                    "paused": bool(a["paused"]), **_permission(cfg, a), "unread": _unread(conn, a["id"]), "tokens_hour": tokens,
                     "tokens_hour_cap": int(cfg.get("agent_hourly_tokens") or 0),
                     "wakes_hour": dispatch.wakes_hour(conn, a, since),
                     # T8a H5: deliveries asking for a wake that it has not taken yet
@@ -208,7 +229,10 @@ def members(conn, cfg: dict) -> list[dict]:
                     # T8b H4: live progress of the running turn, null when idle
                     "progress": {"turn": running[0], "started_at": running[1], "tools": pe.get("tools", 0),
                                  "last_tool": pe.get("last_tool"), "text": pe.get("text", ""),
-                                 "updated_at": pe.get("updated_at", 0.0)} if pe else None,
+                                 "updated_at": pe.get("updated_at", 0.0),
+                                 **({"thread": pe["thread"]} if pe.get("thread") else {}),
+                                 **({"phase": pe["phase"]} if pe.get("phase") else {}),
+                                 **({"items": list(pe["items"])} if pe.get("items") else {})} if pe else None,
                     # T8c H3: the latest turn's context size, and whether a compaction is running
                     **_context(conn, a["id"])})
     return out
@@ -217,8 +241,8 @@ def members(conn, cfg: dict) -> list[dict]:
 # ---- timeline -----------------------------------------------------------------------------------------------
 
 def _via(v: str | None, roster: set) -> str | None:
-    """Contract values: null, "cli", "<provider> sidebar", "coordinator" (a desktop coordinator relayed it)."""
-    if v is None or v == VIA_CLI or v.endswith(" sidebar"):
+    """Contract values: null, "cli", "<provider> sidebar", "<client> web", "coordinator" (a desktop coordinator relayed it)."""
+    if v is None or v == VIA_CLI or v.endswith(" sidebar") or v.endswith(" web"):
         return v
     return "coordinator" if v in roster else v
 
@@ -301,21 +325,40 @@ def alignment(conn, hidden: list | None = None) -> list[dict]:
 def approvals(conn, hidden: list | None = None) -> list[dict]:
     out = []
     for a in db.rows(conn.execute("select * from approvals where state='pending' and id not like 'share:%'"
-                                  " order by created_at")):
+                                  " order by created_at, id")):
         res = a["resources"] or ""
         try:  # resources: the JSON list OpenCode asked about (commands, paths)
             summary = " ; ".join(map(str, json.loads(res))) if res.startswith("[") else res
         except ValueError:
             summary = res
-        out.append({"id": a["id"], "kind": "shell", "member": a["agent_id"],
-                    "summary": f"{a['action'] or 'shell'}: {summary}"[:200], "detail": res, "risk": "normal",
-                    "at": a["created_at"]})
+        item = {"id": a["id"], "kind": "shell", "member": a["agent_id"],
+                "summary": f"{a['action'] or 'shell'}: {summary}"[:200], "detail": res, "risk": "normal",
+                "at": a["created_at"]}
+        if isinstance(a.get("thread_id"), str) and a["thread_id"].strip():
+            item["thread"] = a["thread_id"]
+        mid = a.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+            item["message_id"] = mid
+        out.append(item)
     for e in db.rows(conn.execute("select * from entries where status='proposed' order by id")):
         if e["scope"] in (hidden or ()):
             continue
-        out.append({"id": f"E{e['id']}", "kind": "alignment", "member": e["author"],
-                    "summary": f"{e['kind']}: {e['statement']}"[:200], "detail": e["statement"], "risk": "normal",
-                    "at": e["recorded_at"]})
+        item = {"id": f"E{e['id']}", "kind": "alignment", "member": e["author"],
+                "summary": f"{e['kind']}: {e['statement']}"[:200], "detail": e["statement"], "risk": "normal",
+                "at": e["recorded_at"]}
+        try:
+            refs = [r for r in json.loads(e["refs"] or "[]")
+                    if isinstance(r, int) and not isinstance(r, bool) and r > 0]
+        except ValueError:
+            refs = []
+        if refs:
+            src = conn.execute("select id, thread_id from messages where id=?", (max(refs),)).fetchone()
+            if src is not None:
+                item["message_id"] = src[0]
+                item["thread"] = src[1]
+        elif e.get("thread_id"):
+            item["thread"] = e["thread_id"]
+        out.append(item)
     for a in db.rows(conn.execute("select * from agents where paused=1 and removed=0 order by id")):
         out.append({"id": f"resume:{a['id']}", "kind": "resume", "member": a["id"],
                     "summary": f"{a['id']} is paused; approve to resume it", "detail": "", "risk": "normal",
@@ -340,7 +383,79 @@ def run_view(conn) -> dict | None:
                        for e in reversed(ev)]}
 
 
-def view(conn, cfg: dict, ws: Path, p: Principal, version: int) -> dict:
+def read_t3_room_uid(state: Path | None) -> str | None:
+    """Read-only lookup of `<state>/t3_room_uid`; returns None without creating the file if absent."""
+    if state is None:
+        return None
+    try:
+        val = (Path(state) / "t3_room_uid").read_text(encoding="utf-8").strip()
+        return val or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def dependencies(conn) -> list[dict]:
+    """Operator metadata only. Keep facts, assumptions, requirements and commands out of the sidebar."""
+    return db.rows(conn.execute("""
+        select w.thread_id thread, w.consumer, w.step, w.producer, w.key, m.version, m.digest,
+               a.version adopted, d.state delivery,
+               case when d.state='canceled' or c.state='stopped' then 'canceled'
+                    when m.version is null then 'waiting'
+                    when a.version is null then 'ready'
+                    when a.version=m.version and a.digest=m.digest then 'adopted'
+                    else 'review' end status
+        from milestone_waits w
+        left join deliveries d on d.message_id=w.message_id and d.recipient=w.consumer
+        left join messages msg on msg.id=w.message_id
+        left join chains c on c.id=msg.chain_id
+        left join milestones m on m.rowid=(
+            select rowid from milestones where thread_id=w.thread_id and producer=w.producer and key=w.key
+            order by version desc limit 1)
+        left join milestone_adoptions a on a.rowid=(
+            select rowid from milestone_adoptions where thread_id=w.thread_id and consumer=w.consumer and step=w.step
+            order by version desc limit 1)
+        union all
+        select n.thread_id, n.consumer, n.step, null, null, null, null, null, null,
+               case when c.state='stopped' then 'canceled' else 'unclaimed' end
+        from milestone_needs n join turns t on t.id=n.turn_id join chains c on c.id=t.chain_id
+        where n.producer is null
+        order by thread, consumer, step
+    """))
+
+
+def turn_progress(conn, cfg: dict, reader: str, restrict: bool = False) -> list[dict]:
+    """Memory-only public execution progress per turn for this room, scoped by thread visibility."""
+    act = cfg.get("_turn_activity")
+    if not isinstance(act, dict) or not act:
+        return []
+    known_threads = {r[0] for r in conn.execute("select id from threads")}
+    out = []
+    for entry in sorted(list(act.values()), key=lambda x: x.get("turn", 0)):
+        tid = entry.get("thread")
+        if not tid or tid not in known_threads:
+            continue
+        if restrict and not groups.can_see(conn, reader, tid):
+            continue
+        items = list(entry.get("items") or [])
+        if entry.get("status") != "running" and not items:
+            continue
+        out.append({
+            "turn": entry["turn"],
+            "member": entry["member"],
+            "thread": tid,
+            "status": entry.get("status") or "running",
+            "phase": entry.get("phase"),
+            "tools": int(entry.get("tools") or 0),
+            "last_tool": entry.get("last_tool"),
+            "items": items,
+            "started_at": entry.get("started_at"),
+            "ended_at": entry.get("ended_at"),
+            "updated_at": entry.get("updated_at"),
+        })
+    return out
+
+
+def view(conn, cfg: dict, ws: Path, p: Principal, version: int, state: Path | None = None) -> dict:
     room = room_row(conn, ws)
     restrict = p.kind == "member"  # a member token sees its own threads, not everyone's (T2)
     tl = timeline(conn, p.reader, restrict=restrict)
@@ -348,23 +463,35 @@ def view(conn, cfg: dict, ws: Path, p: Principal, version: int) -> dict:
     pending = approvals(conn, hidden)
     if restrict:  # share requests quote the user's DMs and only the operator can decide them: not for member tokens
         pending = [x for x in pending if x["kind"] != "share"]
+    tp = turn_progress(conn, cfg, p.reader, restrict)
     return {"version": version,
             "room": {"id": room["id"], "name": room["name"], "dir": room["dir"], "host": room["host"],
+                     "t3_room_uid": read_t3_room_uid(state),
                      "info_layer": "on" if config.info_on(cfg) else "off", "created_at": room["created_at"]},
+            **({"t3Sessions": mail.t3_sessions(conn, ws)} if not restrict and p.client == "t3" else {}),
+            **({"turn_progress": tp} if tp else {}),
             "me": {"kind": p.kind, "id": p.reader},
             "members": members(conn, cfg), "threads": threads(conn, p.reader, restrict), "timeline": tl["items"],
             "timeline_cursor": {"oldest": tl["items"][0]["id"] if tl["items"] else None, "has_more": tl["has_more"]},
+            **({"dependencies": dependencies(conn)}
+               if not restrict and config.info_on(cfg) and cfg.get("milestones") else {}),
             "alignment": alignment(conn, hidden), "approvals": pending, "run": run_view(conn),
             "host_wait": dispatch.host_wait(conn, cfg, room["host"]), "mentions_me": mentions_me(conn)}
 
 
 # ---- tokens, invitations ------------------------------------------------------------------------------------
 
-def operator_token(conn, key: bytes, member: str) -> str:
-    tok = auth.mint(key, member, "operator")
+def operator_token(conn, key: bytes, member: str | None, client: str | None = None) -> str:
+    sub = member if member is not None else HUMAN
+    tok = auth.mint(key, sub, "operator")
     with db.tx(conn):
-        conn.execute("insert into operators values(?,?,?)", (digest(tok), member, db.now()))
+        conn.execute("insert into operators(token_digest, member_id, client, created_at) values(?,?,?,?)",
+                     (digest(tok), member, client, db.now()))
     return tok
+
+
+def valid_client(s) -> bool:
+    return isinstance(s, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", s))
 
 
 def new_code(conn) -> str:

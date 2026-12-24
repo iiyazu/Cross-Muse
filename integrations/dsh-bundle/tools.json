@@ -10,7 +10,7 @@
  },
  {
   "name": "xmuse_send",
-  "description": "Send a message. to = peer id (DM), 'human', or a group thread like '#task'. In a group, list the peers who must act in `mentions`; only they (and the thread owner) are woken.",
+  "description": "Send a message. to = peer id (DM), 'human', or a group thread like '#task'. In a group, list the peers who must act in `mentions`: a plain message wakes only them.",
   "inputSchema": {
    "type": "object",
    "required": [
@@ -156,7 +156,7 @@
  },
  {
   "name": "xmuse_thread",
-  "description": "Read a thread's recent messages, or search it with `query`.",
+  "description": "Read-only lookup of an authorized thread's chat history (including earlier passive or already-read messages); filter with `query` or paginate older messages with `before`.",
   "inputSchema": {
    "type": "object",
    "required": [
@@ -173,7 +173,11 @@
     },
     "limit": {
      "type": "integer",
-     "description": "default 20"
+     "description": "default 20 (max 200)"
+    },
+    "before": {
+     "type": "integer",
+     "description": "return messages with id < before for older history"
     }
    }
   }
@@ -236,6 +240,13 @@
      ],
      "description": "default completed (done as asked, nothing new to agree on); needs_alignment: a contract, convention or decision must change or an assumption affects others; blocked: you cannot go on, or checks fail; progress: an interim report"
     },
+    "answers": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "ids of the handoff messages this result hands back, e.g. [10] (message ids, not E numbers); the others stay open. Leave it out when this turn brought you one handoff or none; required when it brought several"
+    },
     "stage": {
      "type": "string",
      "enum": [
@@ -282,7 +293,7 @@
     },
     "evidence": {
      "type": "array",
-     "description": "what backs your claim of success; the hub checks it against this turn's log (a test or command must have run here, a diff file must have been written here)",
+     "description": "what backs your claim of success; the hub checks it against this turn's log. diff: a file you changed with an edit tool this turn. For a file a shell command wrote, run a command that checks its content and give that command with its exit code. test/command: only the last run of that exact command counts",
      "items": {
       "type": "object",
       "additionalProperties": false,
@@ -301,7 +312,7 @@
        },
        "ref": {
         "type": "string",
-        "description": "the command line (test, command) or the file path (diff)"
+        "description": "the whole command line exactly as you ran it (test, command) or the file path (diff)"
        },
        "result": {
         "type": "string",

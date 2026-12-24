@@ -90,3 +90,39 @@ def test_unexpected_handler_errors_answer_500_json(make, monkeypatch):
     monkeypatch.setattr(type(h.hub), "admin_stop", lambda self, b: (_ for _ in ()).throw(OSError("disk")))
     r = h.post("/v1/admin/stop", {}, h.token("human"))
     assert r["error"]["code"] == "internal_error"
+
+
+def test_expiring_group_allows_next_approval_in_same_group_to_renotify(make, monkeypatch):
+    h = make(OC)
+    with h.conn() as c:
+        c.execute(
+            "insert into approvals(id, agent_id, vendor_session, action, resources, created_at, thread_id, message_id)"
+            " values('per_g1', 'opencode-1', 'ses_1', 'shell', '[\"git push\"]', 1, '#room', 42)"
+        )
+    monkeypatch.setattr(h.hub.engine.drivers["opencode"], "approve", failing(http_error(404)))
+    assert h.admin("approve", id="per_g1", decision="once")["result"] == {"ok": True, "expired": True}
+    # Now the group is empty (0 pending); registering a new approval on the same anchor notifies again.
+    h.hub.engine._on_approval(
+        "opencode-1", "ses_1",
+        {"id": "per_g2", "action": "shell", "resources": ["git push"], "current_run": False},
+    )
+    # Wait: unanchored notifies; also test anchored via _approval_source monkeypatch
+    monkeypatch.setattr(h.hub.engine, "_approval_source", lambda *a, **k: (1, "#room", 42))
+    h.hub.engine._on_approval(
+        "opencode-1", "ses_1",
+        {"id": "per_g3", "action": "shell", "resources": ["git push"], "current_run": True},
+    )
+    h.hub.engine._on_approval(
+        "opencode-1", "ses_1",
+        {"id": "per_g4", "action": "shell", "resources": ["git push"], "current_run": True},
+    )
+    notices = [n["body"] for n in h.q("select body from messages where kind='notice' and body like '%per_g%'")]
+    assert any("per_g3" in b for b in notices)
+    assert not any("per_g4" in b for b in notices)
+    # A desktop relay cannot see web cards, so it must receive subsequent IDs and prompts.
+    monkeypatch.setattr("xmuse.mail._desktop_agents", lambda conn: ["desktop"])
+    h.hub.engine._on_approval(
+        "opencode-1", "ses_1",
+        {"id": "per_g5", "action": "shell", "resources": ["git push origin main"], "current_run": True},
+    )
+    assert h.q("select id from messages where kind='notice' and body like '%git push origin main%per_g5%'")

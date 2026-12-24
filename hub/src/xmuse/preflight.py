@@ -59,7 +59,7 @@ def _fix(state: Path, checks: list[doctor.Check]) -> list[str]:
                 continue
             agent_id = c.name[len("agent "):]
             a = db.row(conn.execute("select * from agents where id=?", (agent_id,)))
-            if a and a["vendor"] in ("claude", "opencode") and agent_id not in done:
+            if a and a["vendor"] in ("claude", "opencode") and agent_id not in done:  # t3 members: not rewritten
                 WRITERS[a["vendor"]](ws, a, state)
                 done.add(agent_id)
                 fixed.append(f"{c.name}: {a['vendor']} config rewritten")

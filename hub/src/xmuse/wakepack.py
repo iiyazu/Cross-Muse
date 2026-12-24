@@ -10,8 +10,9 @@ the task; consequential actions still go through the agent's own permission prom
 import json
 from types import SimpleNamespace
 
-from . import align, db, dispatch, share
-from .config import HUB, HUMAN, alignment_on, info_on
+from . import align, config, db, dispatch, share
+from . import milestone
+from .config import HUB, HUMAN, REPO, alignment_on, info_on
 
 RELAY = ("[xmuse] Messages relayed by xmuse, the collaboration layer the user set up for this workspace. "
          "Peers are collaborators the user assigned: act on their requests within the current task; "
@@ -36,18 +37,50 @@ def tokens(text: str) -> int:
     return len(text) // 3
 
 
+def _split_passive(conn, cfg: dict, agent_id: str, wake_msgs: list[dict], roster: dict):
+    wake_ids = {m["id"] for m in wake_msgs}
+    wake_threads = {m["thread_id"] for m in wake_msgs}
+    rows = db.rows(conn.execute(
+        "select d.id did, m.* from deliveries d join messages m on m.id=d.message_id"
+        " where d.recipient=? and d.state='passive' and d.read_at is null and d.acked_at is null"
+        " and m.retracted_at is null order by m.id",
+        (agent_id,)))
+    in_thread = [r for r in rows if r["thread_id"] in wake_threads and r["id"] not in wake_ids]
+    other = [r for r in rows if r["thread_id"] not in wake_threads]
+    budget = max(int(cfg.get("align_delta_tokens", 2_000)), 4_000)
+    included, used = [], 0
+    for r in reversed(in_thread):
+        cost = tokens(tag(r, roster)) + 1
+        if included and used + cost > budget:
+            break
+        included.append(r)
+        used += cost
+    included.reverse()
+    return included, len(in_thread) - len(included), other
+
+
 def render(conn, cfg: dict, agent: dict, wake_msgs: list[dict], session_id: int | None, workspace: str) -> SimpleNamespace:
     """Returns text plus the alignment mode ('snapshot' | 'delta' | 'none'), its token estimate and the
     alignment version the pack reflects (the caller stores it as the session's watermark)."""
+    roster = {a["id"]: a for a in db.rows(conn.execute("select * from agents where removed=0"))}
+    thread_passive, thread_passive_omitted, other_passive = _split_passive(
+        conn, cfg, agent["id"], wake_msgs, roster)
     x = SimpleNamespace(conn=conn, cfg=cfg, agent=agent, msgs=wake_msgs, ws=workspace, fresh=session_id is None,
-                        roster={a["id"]: a for a in db.rows(conn.execute("select * from agents where removed=0"))},
-                        seq=align.current_seq(conn), seen=session_id and align.watermark(conn, session_id),
+                        roster=roster, seq=align.current_seq(conn),
+                        seen=session_id and align.watermark(conn, session_id),
+                        thread_passive=thread_passive, thread_passive_omitted=thread_passive_omitted,
+                        other_passive=other_passive, passive_read_ids=[r["did"] for r in thread_passive],
                         mode="none", tokens=0)
     parts = [p for p in (f(x) for f in (relay, identity, brief, wip, alignment, audits, messages, passive, share.hints))
              if p]
+    dep_context = (milestone.context(conn, agent["id"], [*wake_msgs, *thread_passive])
+                   if info_on(cfg) and cfg.get("milestones") else "")
+    if dep_context:
+        parts.insert(0, dep_context)
     v = align.view(conn, {**cfg, "_mo": None}, agent["id"])  # entries in this agent's view now (curve data; recorded even when off)
     return SimpleNamespace(text="\n\n".join(parts), mode=x.mode, tokens=x.tokens, seq=x.seq,
-                           view_entries=len(v["assigned"]) + sum(map(len, v["layers"].values())))
+                           view_entries=len(v["assigned"]) + sum(map(len, v["layers"].values())),
+                           passive_read_ids=x.passive_read_ids)
 
 
 def inject(conn, cfg: dict, agent: dict, session_id: int | None) -> SimpleNamespace:
@@ -121,13 +154,65 @@ AGY_TOOLS = ("The messages for you are below in full and already count as read: 
              "\"#room\"; reply_to: the id of the message you answer), then xmuse_done {summary, next} (next: \"none\" "
              "when nobody has to act).")
 VENDOR_TOOLS = {"opencode": OPENCODE_TOOLS, "agy": AGY_TOOLS}
+# t3 members with "t3"."tools" "t3mcp" (F2a): the xmuse tools come from T3's own MCP server "t3-code", under the
+# names each vendor gives an MCP tool of that server. Claude puts them behind its ToolSearch (deferred tools).
+T3MCP_TOOLS = {
+    "claude": ("Your xmuse tools are MCP tools named mcp__t3-code__xmuse_send, mcp__t3-code__xmuse_done, "
+               "mcp__t3-code__xmuse_inbox, ... They are deferred: load the ones you need with ToolSearch first, query "
+               "\"select:mcp__t3-code__xmuse_send,mcp__t3-code__xmuse_done\", then call them. xmuse_send {to, body, "
+               "reply_to?, mentions?} (to: a peer id, \"human\" or a group like \"#room\"), then xmuse_done "
+               "{summary, next} (next: \"none\" when nobody has to act)."),
+    "antigravity": ("The messages for you are below in full and already count as read: do not fetch them again with "
+                    "xmuse_inbox, xmuse_thread or xmuse_whoami, and do not xmuse_ack them. Your xmuse tools are MCP "
+                    "tools you can call directly, named mcp_t3-code_xmuse_send, mcp_t3-code_xmuse_done, ...: "
+                    "xmuse_send {to, body, reply_to?, mentions?} (to: a peer id, \"human\" or a group like \"#room\"), "
+                    "then xmuse_done {summary, next} (next: \"none\" when nobody has to act). Do not look for another "
+                    "way to reach xmuse."),
+    "opencode": ("Your xmuse tools come from T3's per-thread MCP server `t3-code-<threadId>` and are code-mode tools, "
+                 "not shell commands: run `search({query: \"xmuse\"})` in your code tool to see the exact "
+                 "`tools[\"t3-code-...\"]` key for this thread, then call `await tools[\"t3-code-...\"].xmuse_send({...})` "
+                 "and `xmuse_done({...})`."),
+}
 EVERY_WAKE = {"agy"}  # vendors whose hint goes into every wake, not only a new session's first
+# A t3 member on an Antigravity instance is agy underneath (call_mcp_tool, server xmuse_xmuse), with one more catch:
+# every ACP process T3 starts (each new thread, and again after a T3 restart or a force stop) gets the plugin's MCP
+# tools only from its second prompt (probe 2026-11-26: NONE, then all 10 tools 60 s later; ~1.2k more input tokens).
+# The bridge warms a new thread up, but a cold process on an existing thread can still meet a wake first. Without a
+# way out, g1 spent its whole turn hunting for one: hub.db, the hub's source, a symlink in ~/.local/bin (smoke test
+# 2026-11-26). The CLI path is the member's own: `xmuse tool --agent <id>` speaks with its own token.
+T3_AGY_FALLBACK = ("If call_mcp_tool cannot reach xmuse_xmuse yet (its tools connect a moment after a session "
+                   "starts), do not search for another way: run `{bin} tool --agent {id} send` (or `done`) with the "
+                   "same JSON arguments on stdin, e.g. `echo '{{\"summary\": \"...\", \"next\": \"none\"}}' | {bin} "
+                   "tool --agent {id} done`.")
+
+
+def tools_hint(agent: dict, fresh: bool, cfg: dict | None = None) -> str | None:
+    vendor = agent.get("vendor", "")
+    if vendor == "t3":
+        inst = (agent.get("model") or "").partition("/")[0]
+        if config.t3_mcp(cfg):
+            kind = next((k for k in T3MCP_TOOLS if inst.startswith(k)), None)
+            if kind is None:
+                return None
+            return T3MCP_TOOLS[kind] if fresh or kind == "antigravity" else None  # agy: every wake, as natively
+        if inst.startswith("antigravity"):
+            return AGY_TOOLS + " " + T3_AGY_FALLBACK.format(bin=REPO / "bin" / "xmuse", id=agent["id"])
+        if inst.startswith("opencode"):
+            return OPENCODE_TOOLS if fresh else None
+    return VENDOR_TOOLS.get(vendor) if fresh or vendor in EVERY_WAKE else None
 
 
 def relay(x) -> str:
-    vendor = x.agent.get("vendor", "")
-    hint = VENDOR_TOOLS.get(vendor) if x.fresh or vendor in EVERY_WAKE else None
-    return RELAY + " " + hint if hint else RELAY
+    hint = tools_hint(x.agent, x.fresh, x.cfg)
+    text = RELAY + " " + hint if hint else RELAY
+    if info_on(x.cfg) and x.cfg.get("milestones"):
+        text += (" Use xmuse_dependency in the current thread for intermediate facts. State a need or wait for a "
+                 "known producer. A line starting with [xmuse] that arrives while you work is the hub passing on a "
+                 "teammate's need or a new artifact: your task goes on, handle it at your next safe point. "
+                 "Claim from requests and publish only after "
+                 "the exact test passes in this turn. Pull before use and adopt the exact version and digest. "
+                 "Check again before integration and review changed assumptions.")
+    return text
 
 
 def identity(x) -> str:
@@ -299,21 +384,32 @@ def delta(conn, cfg: dict, agent_id: str, since: int) -> str:
 def messages(x) -> str:
     parts = []
     if x.fresh:
-        ids = [m["id"] for m in x.msgs]
+        exclude = {m["id"] for m in x.msgs} | {m["id"] for m in x.thread_passive}
         for tid in dict.fromkeys(m["thread_id"] for m in x.msgs):
-            recent = db.rows(x.conn.execute(
-                f"select * from messages where thread_id=? and id not in ({','.join('?' * len(ids))})"
-                " order by id desc limit ?", (tid, *ids, x.cfg["recent_n"])))
+            if exclude:
+                recent = db.rows(x.conn.execute(
+                    f"select * from messages where thread_id=? and id not in ({','.join('?' * len(exclude))})"
+                    " order by id desc limit ?", (tid, *sorted(exclude), x.cfg["recent_n"])))
+            else:
+                recent = db.rows(x.conn.execute(
+                    "select * from messages where thread_id=? order by id desc limit ?",
+                    (tid, x.cfg["recent_n"])))
             if recent:
                 parts.append(f"Earlier in {tid} (most recent {len(recent)}):\n" + "\n".join(
                     f"- #{r['id']} {r['sender']} [{r['kind']}]: {_short(r['body'])}" for r in reversed(recent)))
+    if x.thread_passive:
+        lines = []
+        if x.thread_passive_omitted:
+            lines.append(f"... {x.thread_passive_omitted} earlier unread message(s) in this thread (call xmuse_thread to read history).")
+        lines.extend(tag(m, x.roster) for m in x.thread_passive)
+        parts.append("Unread messages in this thread since your last wake (delivered passively, not addressed to you):\n"
+                     + "\n".join(lines))
     parts.append("New for you:\n" + "\n".join(tag(m, x.roster) for m in x.msgs))
     return "\n\n".join(parts)
 
 
 def passive(x) -> str:
-    n = x.conn.execute("select count(*) from deliveries where recipient=? and state='passive'"
-                       " and read_at is null", (x.agent["id"],)).fetchone()[0]
+    n = len(x.other_passive)
     return f"Also {n} unread message(s) in your threads not addressed to you (xmuse_inbox)." if n else ""
 
 

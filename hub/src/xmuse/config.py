@@ -19,6 +19,9 @@ DEFAULTS = {
     # T14 master switch (team group T-plain): off = only kind=message. No decision/assumption/question/handoff entries,
     # no injection, no scope or question routing, no dependency wake; tools and prompts no longer offer them.
     "info_layer": "on",
+    "milestones": False,             # opt-in local handoff prototype; T3 must refresh its tool manifest
+    "interject": True,               # say a new need or artifact into the teammate's running turn (engine._say_notes);
+                                     # off: it is delivered when that turn ends
     "review_gate": True,             # done next=none is handed to a member with role "reviewer" first (evidence.py)
     "stall_notice": True,            # a turn that ends with handoffs unreturned notifies the assigner (stall.py)
     "preset_tick": 2.0,             # seconds between checks of a running orchestration preset (preset.py)
@@ -68,8 +71,9 @@ DEFAULTS = {
 }
 
 MODELS = {"claude": "claude-opus-5-5", "opencode": "opencode-go/muse-spark-1.3-contributor",
-          "dsh": "opencode-go/muse-spark-1.3-contributor", "agy": "gemini-3.8-flash-high"}
-FAMILIES = {"claude": "anthropic", "opencode": "opencode", "dsh": "deepseek", "agy": "google"}  # fallback when the model says nothing
+          "dsh": "opencode-go/muse-spark-1.3-contributor", "agy": "gemini-3.8-flash-high",
+          "t3": "claudeAgent/claude-haiku-5-5"}
+FAMILIES = {"claude": "anthropic", "opencode": "opencode", "dsh": "deepseek", "agy": "google", "t3": "t3"}  # fallback when the model says nothing
 # The family a peer sees is the model's, not the shell's (audit C; T8): dsh running muse-spark is not "deepseek".
 MODEL_FAMILIES = [("claude", "anthropic"), ("deepseek", "deepseek"), ("muse-spark", "opencode"), ("gpt-", "openai"),
                   ("gemini", "google"), ("qwen", "qwen"), ("glm", "zhipu"), ("kimi", "moonshot")]
@@ -78,6 +82,35 @@ MODEL_FAMILIES = [("claude", "anthropic"), ("deepseek", "deepseek"), ("muse-spar
 def family(vendor: str, model: str | None) -> str:
     m = (model or "").lower()
     return next((f for key, f in MODEL_FAMILIES if key in m), FAMILIES[vendor])
+
+
+def t3_mcp(cfg: dict | None) -> bool:
+    """True when t3 members get their xmuse tools from T3's own MCP (config "t3"."tools", default "t3mcp"): they write
+    no project-level MCP config. Without a config (None) the question is not asked: the 1b answer, False."""
+    return cfg is not None and ((cfg.get("t3") or {}).get("tools") or "t3mcp") == "t3mcp"
+
+
+def mcp_slot(vendor: str, model: str | None = None, cfg: dict | None = None) -> tuple[str, str] | None:
+    """Which single-identity project MCP config file a member writes in its workdir: (slot_name, file_label) or None.
+    Shared by init.add_agent and doctor._instances so collision checks stay symmetric across claude/agy/opencode/t3.
+    With cfg given, a t3 member in "t3mcp" mode has no slot (T3's MCP serves its tools, nothing is written)."""
+    if vendor == "claude":
+        return ("claude", ".mcp.json")
+    if vendor == "agy":
+        return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+    if vendor == "opencode":
+        return ("opencode", "opencode.json")
+    if vendor == "t3":
+        if t3_mcp(cfg):
+            return None
+        inst = (model or "").partition("/")[0]
+        if inst.startswith("claude"):
+            return ("claude", ".mcp.json")
+        if inst.startswith("antigravity"):
+            return ("antigravity", ".agents/plugins/xmuse/mcp_config.json")
+        if inst.startswith("opencode"):
+            return ("opencode", "opencode.json")
+    return None
 
 REPO = Path(__file__).resolve().parents[3]
 SHIM = REPO / "shim" / "server.ts"

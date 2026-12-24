@@ -4,6 +4,7 @@ import codecs
 import json
 import logging
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -20,6 +21,8 @@ from .env import clean_env
 
 HUB_START_TIMEOUT_S = 600  # a module constant so tests can shorten it
 HUB_LOCKED_EXIT = 3  # `hub run` exit code: another hub already holds <state>/hub.lock
+SEND_WAIT_TIMEOUT_S = 60.0  # bounded wait when `send` meets a hub still holding hub.lock
+SEND_WAIT_INTERVAL_S = 0.25
 
 
 def _pid_text(pid: int) -> str:
@@ -45,6 +48,79 @@ def call(state: Path, path: str, body: dict | None = None, token: str = "_admin"
     if "error" in out:
         raise SystemExit(f"error: {out['error']['code']}: {out['error']['message']}")
     return out["result"]
+
+
+def _read_hub_port(state: Path) -> int | None:
+    hub = state / "hub.json"
+    if not hub.exists():
+        return None
+    try:
+        port = json.loads(hub.read_text(encoding="utf-8")).get("port")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 < port < 65536):
+        return None
+    return port
+
+
+def _post_admin_send(state: Path, port: int, payload: dict) -> dict:
+    tok = (state / "tokens" / "_admin").read_text(encoding="utf-8").strip()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/admin/send",
+        method="POST",
+        data=json.dumps(payload).encode(),
+        headers={"authorization": "Bearer " + tok, "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            out = json.loads(e.read())
+        except ValueError:
+            raise SystemExit(f"error: http {e.code}")
+        if isinstance(out, dict) and isinstance(out.get("error"), dict):
+            raise SystemExit(f"error: {out['error']['code']}: {out['error']['message']}")
+        raise SystemExit(f"error: http {e.code}")
+    if "error" in out:
+        raise SystemExit(f"error: {out['error']['code']}: {out['error']['message']}")
+    return out["result"]
+
+
+def send_call(state: Path, body: dict, *, timeout: float | None = None, interval: float | None = None) -> dict:
+    """POST /v1/admin/send with bounded wait while a hub holds hub.lock and is not yet connectable.
+
+    Preserves an explicit idem key or generates one once for this invocation so retries never duplicate.
+    Business/HTTP rejections fail immediately without retrying.
+    """
+    payload = dict(body)
+    if not payload.get("idem"):
+        payload["idem"] = f"cli:{secrets.token_hex(12)}"
+    wait_timeout = SEND_WAIT_TIMEOUT_S if timeout is None else float(timeout)
+    poll_interval = SEND_WAIT_INTERVAL_S if interval is None else float(interval)
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    waited_pid: int | None = None
+    log_path = state / "logs" / "hub.log"
+    while True:
+        port = _read_hub_port(state)
+        if port is not None:
+            try:
+                return _post_admin_send(state, port, payload)
+            except urllib.error.URLError as e:
+                if isinstance(e.reason, TimeoutError):
+                    raise SystemExit(f"error: send timed out talking to hub on port {port}: {e.reason}")
+            except ConnectionError:
+                pass
+        holder = hublock.holder(state)
+        if holder is None:
+            if waited_pid is not None:
+                raise SystemExit(f"hub ({_pid_text(waited_pid)}) exited while starting; see {log_path}")
+            raise SystemExit("hub is not running (xmuse hub start)")
+        waited_pid = holder
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(f"hub ({_pid_text(holder)}) did not become ready within {wait_timeout:g}s; see {log_path}")
+        time.sleep(min(poll_interval, remaining))
 
 
 def act(state: Path, body: dict) -> dict:
@@ -395,12 +471,13 @@ def main(argv=None) -> None:
     ap.add_argument("--ws", type=Path, help="workspace (default: search upward from cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
+    p.add_argument("--milestones", action="store_true", help="enable verified step dependencies for this room")
     p.add_argument("workspace", type=Path)
     p = sub.add_parser("agent")
     p.add_argument("action", choices=["add", "list", "remove", "release"])  # remove: take a member out of the room;
     # release: free its session binding so the next join (the coordinator's sidebar) can take the member over
     p.add_argument("id", nargs="?")
-    p.add_argument("--vendor", choices=["claude", "opencode", "dsh", "agy"])
+    p.add_argument("--vendor", choices=["claude", "opencode", "dsh", "agy", "t3"])
     p.add_argument("--model")
     p.add_argument("--role", default="")
     p.add_argument("--description", help="what this member is responsible for (peers and the sidebars see it)")
@@ -412,6 +489,12 @@ def main(argv=None) -> None:
                                             "workspace root (claude: one member per directory)")
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                    help="--vendor claude headless: passed to claude --effort; ignored for other vendors")
+    from .adapters.t3 import REASONING_EFFORTS, RUNTIME_MODES
+    p.add_argument("--t3-reasoning-effort", choices=REASONING_EFFORTS,
+                   help="explicit Codex reasoning effort for a --vendor t3 seat")
+    p.add_argument("--permission", choices=[*RUNTIME_MODES, "turbo"],
+                   help="permission level of a --vendor t3 seat (turbo = full-access: nothing asks). Default: the room's "
+                        "t3.runtime_mode, else auto")
     p.add_argument("--extra-mcp", type=Path, help="dsh / opencode headless: JSON file with a list of extra stdio MCP "
                                                   'servers [{"name", "command", "args", "env"}] (dsh run overlay, '
                                                   "opencode instance config)")
@@ -436,6 +519,10 @@ def main(argv=None) -> None:
     p.add_argument("--thread")
     p = sub.add_parser("resume")
     p.add_argument("--agent", required=True)
+    p = sub.add_parser("permission", help="set a T3 member's permission level from its next turn on")
+    p.add_argument("agent")
+    p.add_argument("mode", choices=[*RUNTIME_MODES, "turbo", "room"],
+                   help="turbo = full-access (nothing asks); room = follow the room's t3.runtime_mode, else auto")
     p = sub.add_parser("thread", help="thread <id> --owner <agent> | thread close <id>")
     p.add_argument("id")
     p.add_argument("tid", nargs="?")
@@ -520,12 +607,12 @@ def main(argv=None) -> None:
         sys.exit(doctor.report(doctor.run(doctor.find_state(a.ws))))
     if a.cmd == "init":
         from .init import init
-        print(f"state: {init(a.workspace)}")
+        print(f"state: {init(a.workspace, milestones=a.milestones)}")
         return
     if a.cmd == "hub" and a.action == "run":
         from .server import Hub
         logging.basicConfig(level=logging.INFO)  # hub service process only: stderr is hub.log (memoryos-call lines)
-        st = Path(os.environ["XMUSE_STATE"])
+        st = config.find_state(a.ws)
         try:
             hub = Hub(st)
         except hublock.HubLocked as e:
@@ -564,6 +651,10 @@ def main(argv=None) -> None:
             st["cwd"] = str(a.cwd)
         if a.effort:
             st["effort"] = a.effort
+        if a.t3_reasoning_effort:
+            st["t3_reasoning_effort"] = a.t3_reasoning_effort
+        if a.permission:
+            st["t3_runtime_mode"] = "full-access" if a.permission == "turbo" else a.permission
         agent = add_agent(state, a.id, a.vendor, a.model, a.role, st or None, a.description)
         if a.allow:
             conn = db.connect(state / "hub.db")
@@ -579,13 +670,16 @@ def main(argv=None) -> None:
         print(json.dumps(act(state, {"act": "invite", "vendor": a.vendor, "role": a.role,
                                      "description": a.description, "name": a.name}), indent=1, ensure_ascii=False))
     elif a.cmd == "send":
-        print(json.dumps(call(state, "/v1/admin/send", {"to": a.to, "body": a.body, "kind": a.kind,
-                                                         "mentions": a.mention, "idem": a.idem,
-                                                         "scope": a.scope, "supersedes": a.supersedes})))
+        print(json.dumps(send_call(state, {"to": a.to, "body": a.body, "kind": a.kind,
+                                           "mentions": a.mention, "idem": a.idem,
+                                           "scope": a.scope, "supersedes": a.supersedes})))
     elif a.cmd == "stop":
         print(json.dumps(call(state, "/v1/admin/stop", {"agent": a.agent, "thread": a.thread})))
     elif a.cmd == "resume":
         print(json.dumps(call(state, "/v1/admin/resume", {"agent": a.agent})))
+    elif a.cmd == "permission":
+        mode = {"turbo": "full-access", "room": None}.get(a.mode, a.mode)
+        print(json.dumps(act(state, {"act": "permission", "member": a.agent, "mode": mode})))
     elif a.cmd == "thread" and a.id == "close":
         print(json.dumps(call(state, "/v1/admin/close", {"id": a.tid})))
     elif a.cmd == "thread":

@@ -28,8 +28,8 @@ log = logging.getLogger("xmuse.api")
 THREADS = 256  # long polls (/v1/view, /v1/relay/poll) hold a thread each while they wait
 RELAY = {"bind": "relay_bind", "unbind": "relay_unbind", "poll": "relay_poll", "delivered": "relay_delivered"}
 SIDEBAR = [("GET", "/v1/view"), ("GET", "/v1/timeline"), ("POST", "/v1/act"), ("POST", "/v1/rooms"),
-           ("GET", "/v1/rooms"), ("POST", "/v1/join"), ("POST", "/v1/rebind"), ("POST", "/v1/leave"),
-           ("GET", "/v1/agents"), ("POST", "/v1/agents/scan"), ("POST", "/v1/agents/trial"),
+           ("GET", "/v1/rooms"), ("POST", "/v1/join"), ("POST", "/v1/operator"), ("POST", "/v1/rebind"),
+           ("POST", "/v1/leave"), ("GET", "/v1/agents"), ("POST", "/v1/agents/scan"), ("POST", "/v1/agents/trial"),
            ("POST", "/v1/agents/model"), ("GET", "/v1/compact_instructions")]
 
 
@@ -83,6 +83,10 @@ def build(hub) -> FastAPI:
     async def tool(name: str, request: Request):
         return await agent_call(request, lambda c, b, s, _: hub.tool(c, name, b.get("args", {}), s), False)
 
+    @app.post("/v1/snapshot")
+    async def snapshot(request: Request):
+        return await agent_call(request, lambda c, b, s, _: hub.snapshot(c, b, s), False)
+
     @app.post("/v1/hooks/{vendor}")
     async def hook(vendor: str, request: Request):
         if vendor not in ("claude", "dsh"):
@@ -131,6 +135,8 @@ def build(hub) -> FastAPI:
                 status, out = 400, {"error": e.code, "message": e.message}
             except (KeyError, TypeError, ValueError) as e:
                 status, out = 400, {"error": "bad_request", "message": repr(e)}
+                log.warning("sidebar %s %s from %s -> %s bad_request", method, path,
+                            request.client.host if request.client else "?", status, exc_info=True)
             except Exception as e:  # noqa: BLE001 - the sidebar needs a JSON answer
                 log.exception("unhandled error in %s %s", method, path)
                 status, out = 500, {"error": "internal_error", "message": f"{type(e).__name__}: {e}"}

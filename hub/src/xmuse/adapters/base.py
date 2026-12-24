@@ -61,6 +61,8 @@ class TurnSpec:
     prompt: str
     cwd: Path
     run_log: Path          # where the adapter keeps the raw vendor stream for this turn
+    thread: str | None = None  # the xmuse thread this turn serves (room binding), for adapters that bind to it
+    invocation: dict | None = None
 
 
 @dataclass
@@ -76,6 +78,7 @@ class TurnEnd:
                                    # one; 'hold' = session stays busy (lease refused), pause the agent for the human
     reply: str | None = None       # the turn's last assistant text (H13): forwarded to the waking thread when the
                                    # turn sent nothing itself
+    native_id: str | None = None   # provider session inside a T3 thread, when the bridge returned one
 
 
 @dataclass

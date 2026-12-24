@@ -102,9 +102,16 @@ def approvals(conn) -> list[dict]:
     for a in db.rows(conn.execute("select * from approvals where id like 'share:%' and state='pending'"
                                   " order by created_at, id")):
         d = json.loads(a["resources"])
-        out.append({"id": a["id"], "kind": "share", "member": a["agent_id"],
-                    "summary": f"{a['agent_id']} 想把 #{d['message_id']} 分享给 {d['to']}"[:200], "detail": d,
-                    "risk": "normal", "at": a["created_at"]})
+        item = {"id": a["id"], "kind": "share", "member": a["agent_id"],
+                "summary": f"{a['agent_id']} 想把 #{d['message_id']} 分享给 {d['to']}"[:200], "detail": d,
+                "risk": "normal", "at": a["created_at"]}
+        mid = d.get("message_id")
+        if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0:
+            src = conn.execute("select id, thread_id from messages where id=?", (mid,)).fetchone()
+            if src is not None:
+                item["message_id"] = src[0]
+                item["thread"] = src[1]
+        out.append(item)
     return out
 
 

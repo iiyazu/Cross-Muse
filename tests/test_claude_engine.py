@@ -130,34 +130,43 @@ def test_queued_messages_merge_into_one_turn(make):
     assert {d["turn_id"] for d in h.q("select turn_id from deliveries where message_id>1")} == {2}
 
 
-def test_member_group_message_wakes_only_mentions_and_owner(make):
+def test_member_group_message_wakes_only_explicit_mentions_while_structured_keeps_owner(make):
     h = make([("claude-1", "claude"), ("claude-2", "claude"), ("claude-3", "claude")])
     h.plan_claude({}, {})
     h.tool("claude-1", "xmuse_send", to="#task", body="kickoff", mentions=["claude-2"])
     h.wait_quiet()
     assert [t["agent_id"] for t in h.turns()] == ["claude-2"]
     assert h.admin("thread", id="#task", owner="claude-3")["result"]["ok"]
+    # Ordinary agent group message without mentions stays passive even when thread.owner is set.
     h.tool("claude-1", "xmuse_send", to="#task", body="fyi")
+    h.wait_quiet()
+    assert [t["agent_id"] for t in h.turns()] == ["claude-2"]
+    # Structured group message (question) still wakes thread owner.
+    h.tool("claude-1", "xmuse_send", to="#task", body="need owner input?", kind="question")
     h.wait_quiet()
     assert [t["agent_id"] for t in h.turns()] == ["claude-2", "claude-3"]
     passive = h.q("select recipient from deliveries where state='passive' order by id")
     from collections import Counter
     assert Counter(p["recipient"] for p in passive) == Counter(
-        {"claude-3": 2, "claude-2": 2, "claude-1": 2})  # + H13 auto-forwards (passive, wake nobody)
+        {"claude-3": 3, "claude-2": 3, "claude-1": 2})  # ordinary fyi + structured + H13 auto-forwards
     assert h.q("select count(*) n from deliveries where wake=1 and state not in ('canceled','done')")[0]["n"] == 0
     assert {m["via"] for m in h.q("select distinct via from messages where sender in ('claude-2','claude-3')"
                                   " and kind='message'")} == {"auto_reply"}
 
 
-def test_user_broadcast_wakes_every_member(make):
+def test_user_unaddressed_group_message_stays_passive_until_mentioned(make):
     h = make([("claude-1", "claude"), ("claude-2", "claude"), ("claude-3", "claude")])
-    h.plan_claude({}, {}, {})
-    h.send("#task", "all hands")  # T8a H8: no mentions, so everyone
+    h.plan_claude({})
+    h.send("#task", "shared background note")
     h.wait_quiet()
-    assert sorted(t["agent_id"] for t in h.turns()) == ["claude-1", "claude-2", "claude-3"]
-    assert {r["recipient"]: r["wake"] for r in h.q(
-        "select recipient, wake from deliveries where message_id=1")} == {
-        "claude-1": 1, "claude-2": 1, "claude-3": 1}
+    assert h.turns() == []
+    assert {r["recipient"]: (r["wake"], r["state"]) for r in h.q(
+        "select recipient, wake, state from deliveries where message_id=1")} == {
+        "claude-1": (0, "passive"), "claude-2": (0, "passive"), "claude-3": (0, "passive")}
+    h.send("#task", "@claude-2 please read the note", mentions=["claude-2"])
+    h.wait_quiet()
+    assert [t["agent_id"] for t in h.turns()] == ["claude-2"]
+    assert "shared background note" in h.claude_calls()[0]["prompt"]
 
 
 def test_peer_reply_continues_the_chain_and_wakes_the_peer(make):

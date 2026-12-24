@@ -9,15 +9,22 @@ notice -> turn -> notice loop).
 Dedup is windowed: a pair x path notified longer ago than `overlap_window_s`
 notifies again (and refreshes its timestamp).
 
+Members sharing a worktree also see each other's writes in their snapshots. A touch is
+dropped only when both hold (see _attributed): the turn's complete T3 log rules out
+that it wrote the path, and a turn running at the same time logged a write of it.
+Anything less keeps the notice: a false notice is cheaper than a missed one.
+
 Not a git repo -> skip silently, never an error. Over TOO_MANY dirty files ->
 record nothing for that turn (a marker row would false-positive the matcher).
 """
 import hashlib
+import json
 import logging
+import re
 import subprocess
 from pathlib import Path
 
-from . import db, room
+from . import db, evidence, room
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +128,135 @@ def head_files(workdir: Path, old_head: str | None, new_head: str | None) -> set
     return set(out.splitlines()) if out is not None else set()
 
 
+# ---- who wrote it: the turns' own logs -------------------------------------------------------------------------
+
+_META = {"thinking", "approval", "plan", "status", "error"}
+_ROOM_TOOLS = {"xmuse_" + name for name in (
+    "send", "done", "dependency", "inbox", "ack", "thread", "context", "whoami", "share", "leave_thread"
+)}
+
+
+def _turn_log(conn, turn_id):
+    """Do not silently skip damaged lines: one might describe a write."""
+    state = evidence._state_dir(conn)
+    if state is None:
+        return []
+    try:
+        with (state / "runs" / f"turn-{turn_id}.jsonl").open(encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def _source_readonly(item):
+    """Assume native workspace setup and ordinary test runs leave sources alone.
+    Known gap: tests, fixtures or setup hooks can themselves rewrite source files.
+    Reject shell expansions, redirections, arbitrary plugins and output options.
+    """
+    raw = item.get("input", "")
+    if raw == "Preparing workspace" and "native-item:workspace-preparation%3A" in item["id"]:
+        return True
+    for part in evidence._cmd(raw).split("&&"):
+        cmd = part.strip(" \t")
+        if re.fullmatch(r"(?:pwd|ls|cat|head|tail|wc)(?: +[\w./-]+)*|cd(?: +[\w./-]+)?", cmd):
+            continue
+        if not re.fullmatch(
+            r"python(?:3(?:\.[0-9]+)?)? +-m +(?:unittest|pytest)"
+            r"(?: +(?:[\w./][\w./:-]*|-q|-v|-vv|-x|-s|-f|--quiet|--verbose|-p +no:cacheprovider))*",
+            cmd,
+        ):
+            return False
+    return True
+
+
+def _edits(log, *, complete):
+    """Absolute edit paths. To exclude a writer we need every possible edit;
+    to identify a writer, only positive evidence of successful edits is useful."""
+    tools, settled, paths = {}, {}, set()
+    total = -1
+    for obj in log:
+        if obj.get("event") == "progress" and complete:
+            n = obj.get("tools")
+            if type(n) is not int or n < 0 or n < total:
+                return None
+            total = n
+            for item in obj.get("items", []):
+                kind = item.get("kind")
+                if kind in _META:
+                    continue
+                i = item.get("id")
+                if not isinstance(i, str) or not i or tools.setdefault(i, kind) != kind:
+                    return None
+                if kind == "tool":
+                    name = item.get("tool", "").removeprefix("t3-code.")
+                    if name not in _ROOM_TOOLS and name != "ToolSearch":
+                        return None
+                elif kind == "inspect" and item.get("tool") == "Read":
+                    continue  # T3 counts native reads but emits no turn_item for them.
+                elif kind not in ("command", "file_change"):
+                    return None
+        if obj.get("event") != "turn_item":
+            continue
+        it = obj["item"]
+        typ, i = it["type"], it["id"]
+        if not isinstance(i, str) or not i or i in settled:
+            return None
+        if typ == "command_execution":
+            settled[i] = "command"
+            if complete and not _source_readonly(it):
+                return None
+        elif typ == "file_change":
+            settled[i] = typ
+            if not complete and it.get("status") != "completed":
+                continue
+            changes = it.get("changes", [])
+            if not isinstance(changes, list):
+                return None
+            for change in changes or [{"path": it.get("fileName")}]:
+                path = change.get("path")
+                if not isinstance(path, str) or not Path(path).is_absolute():
+                    return None
+                if any(k in change for k in ("oldPath", "previousPath", "newPath", "movePath")) or (
+                        change.get("operation") in ("rename", "move")):
+                    return None
+                paths.add(Path(path).resolve())
+        elif complete:
+            return None
+    if complete:
+        if not log or total != len(tools) or log[-1].get("ok") is not True or log[-1].get("runStatus") != "completed":
+            return None
+        if {i: k for i, k in tools.items() if k not in ("tool", "inspect")} != settled:
+            return None
+        for key, kind in (("commands", "command"), ("fileChanges", "file_change")):
+            count = log[-1].get(key)
+            if type(count) is not int or count != list(settled.values()).count(kind):
+                return None
+    return paths
+
+
+def _attributed(conn, turn_id, top, changed):
+    """Filter once at snapshot time. Later writes must never erase an earlier touch."""
+    try:
+        others = conn.execute(
+            "select o.id from turns o join turns t on t.id=? where o.agent_id!=t.agent_id"
+            " and t.adapter='t3_bridge' and o.adapter='t3_bridge'"
+            " and o.started_at<=coalesce(t.ended_at, ?) and coalesce(o.ended_at, ?)>=t.started_at",
+            (turn_id, db.now(), db.now())).fetchall()
+        if not others or top is None:
+            return changed
+        own = _edits(_turn_log(conn, turn_id), complete=True)
+        if own is None:
+            return changed
+        peers = set()
+        for (other,) in others:
+            peers.update(_edits(_turn_log(conn, other), complete=False) or ())
+        borrowed = peers - own
+        return {p for p in changed if (top / p).resolve() not in borrowed}
+    except Exception:
+        log.exception("overlap attribution failed for turn %s", turn_id)
+        return changed
+
+
 def record_turn_end(conn, cfg: dict, agent_id: str, turn_id: int, workdir,
                     pre: tuple, started_at: float, ended_at: float) -> list[str]:
     """Snapshot, diff vs pre, store touched rows, check overlaps, notify. Any
@@ -153,6 +289,7 @@ def _record(conn, cfg, agent_id, turn_id, workdir, pre, started_at, ended_at):
     changed = diff(pre_entries, entries) | head_files(workdir, pre_head, hd)
     if not changed or MARKER in changed:
         return []
+    changed = _attributed(conn, turn_id, top, changed)
     now = db.now()
     with db.tx(conn):
         conn.executemany("insert into touched(turn_id, agent_id, repo, worktree, path, at)"

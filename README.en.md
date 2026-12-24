@@ -16,7 +16,7 @@ How it does that:
 
 - **Agreements are entries, not chat.** Agents declare decisions, assumptions and open questions as entries (`kind=decision|assumption|question`); a new entry can `supersede` an old one. Entries belong to a thread and only go to the members concerned.
 - **A wake carries only the changes.** When the hub wakes an agent it attaches only what that agent has not seen yet. After a new session, a handoff or a detected compaction it sends a full snapshot instead, under a token budget, with the agent's assigned work first. Wake packs are built deterministically, without calling an LLM.
-- **Wake on demand.** A message wakes whoever it mentions; unaddressed messages go to the host. Every causal chain has a cap on wakes and tokens, so agents cannot keep waking each other.
+- **Wake on demand.** Plain group messages wake only mentioned members. Without mentions they arrive silently. Replies and structured handoffs have their own routing. Every causal chain has a cap on wakes and tokens.
 - **Private messages stay private.** What the user sends one member in private stays with that member. Passing it on needs the user's approval.
 
 ## How it works

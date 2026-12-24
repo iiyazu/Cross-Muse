@@ -16,12 +16,14 @@ import urllib.error
 import urllib.parse
 from pathlib import Path
 
-from . import agents, align, api, audit, auth, config, db, dispatch, hublock, mail, memoryos, otel, peer, preset, registry
-from . import share, threads
+from . import agents, align, api, audit, auth, config, db, dispatch, hublock, mail, memoryos, milestone, otel, peer, preset, registry
+from . import share, snapshot, threads
 from . import wakepack
 from . import otel_remote
 from . import room as rooms
+from .adapters import t3
 from .adapters.agy import AgyDriver
+from .adapters.t3 import ApprovalGoneError, T3Driver
 from .adapters.claude import ClaudeDriver
 from .adapters.dsh import DshDriver
 from .adapters.opencode import POLICIES, OpenCodeDriver, Server
@@ -66,6 +68,8 @@ class Hub:
         with db.tx(self.db()) as c:  # databases from before T8 stored the shell's family; peers see the model's
             for aid, vendor, model in c.execute("select id, vendor, model from agents").fetchall():
                 c.execute("update agents set family=? where id=?", (config.family(vendor, model), aid))
+            # standalone operator tokens (POST /v1/operator) live in client memory only; revoke them on hub restart.
+            c.execute("delete from operators where member_id is null")
         self.mo = self.cfg["_mo"] = memoryos.Client(self.cfg["memoryos_url"], self.cfg["memoryos_skip"])  # align.view reads it from cfg
         otel_remote.install(self)  # optional: MemoryOS calls in the traces when export is on (otel_remote.py)
         self.curator = memoryos.Curator(self.mo, self.db, self.cfg)
@@ -83,6 +87,7 @@ class Hub:
         self.join_lock, self.started_at = threading.Lock(), time.time()
         self.version = rooms.stored_version(self.db())
         self.engine = Engine(state, self.cfg, self.db, {}, self.ws)
+        self.engine.on_progress = self._notify_relay
         policy = os.environ.get("XMUSE_SHELL_POLICY") or "auto"
         if policy not in POLICIES:
             raise SystemExit(f"XMUSE_SHELL_POLICY must be one of {', '.join(POLICIES)}, not {policy!r}")
@@ -106,12 +111,20 @@ class Hub:
             self.engine.drivers["dsh"] = DshDriver(self.engine, state, self.cfg)
         if self.db().execute("select 1 from agents where vendor='agy'").fetchone():
             self.engine.drivers["agy"] = AgyDriver(self.engine, state, self.cfg)
+        if self.db().execute("select 1 from agents where vendor='t3'").fetchone():
+            self.engine.drivers["t3"] = T3Driver(self.engine, state, self.cfg)
+        self.engine.recover_drivers()
         self.expire_stale_approvals()
 
     def precheck(self) -> list[str]:
         """Each agent's explicit model must exist before anything is delivered (dsh: about 10 s per model)."""
         errors = []
         for a in db.rows(self.db().execute("select * from agents order by id")):
+            if a["vendor"] == "t3" and not db.polled(a) and not a["removed"]:
+                instance, _, model = (a["model"] or "").partition("/")
+                if not instance or not model:
+                    mail.notice(self.db(), mail.dm_id(a["id"], config.HUMAN),
+                                f"{a['id']}: T3 模型配置无效，请改为 provider/model 后再派活。")
             check = getattr(self.engine.drivers[a["vendor"]], "precheck", None)
             err = check and not db.polled(a) and check(a, self.ws)  # polled agents never run in the background
             if err:
@@ -152,12 +165,16 @@ class Hub:
                     **({"entries": out["entries"]} if out.get("entries") else {}),
                     **{k: out[k] for k in ("blocked", "released", "routed_to") if out.get(k)},
                     **({"duplicate": True} if out.get("duplicate") else {})}
+        if name == "xmuse_dependency":
+            out = milestone.act(conn, agent, args)
+            self.engine.kick()  # a released step wakes its consumer; a new note is said or delivered
+            return out
         if name == "xmuse_inbox":
             return mail.inbox(conn, agent, args.get("unread_only", True))
         if name == "xmuse_ack":
             return {"acked": mail.ack(conn, agent, args["ids"], args.get("outcome"))}
         if name == "xmuse_thread":
-            return mail.thread(conn, agent, args["id"], args.get("query"), args.get("limit", 20))
+            return mail.thread(conn, agent, args["id"], args.get("query"), args.get("limit", 20), args.get("before"))
         if name == "xmuse_leave_thread":
             return threads.leave(conn, agent, args["thread"])
         if name == "xmuse_context" and not config.alignment_on(self.cfg):  # M1 behaviour: recent messages only
@@ -168,7 +185,8 @@ class Hub:
             return align.view(conn, self.cfg, agent, args.get("topic"), args.get("topic") or "")
         if name == "xmuse_done":
             out = mail.done(conn, agent, args["summary"], args["next"], args.get("declares"), args.get("stage"),
-                            outcome=args.get("outcome"), evidence=args.get("evidence"), cfg=self.cfg)
+                            outcome=args.get("outcome"), evidence=args.get("evidence"), cfg=self.cfg,
+                            answers=args.get("answers"))
             self.engine.kick()  # a result for the host, or a review handoff, may wake someone
             return out
         if name == "xmuse_share":
@@ -184,6 +202,18 @@ class Hub:
                                      via=agent, user_said=args["user_said"])
             return out
         return mail.whoami(conn, agent, str(self.ws))
+
+    def snapshot(self, agent: str, body: dict, session: str | None = None):
+        """POST /v1/snapshot (F2b): what a t3 member has lost when T3 put it in a new native session inside the same T3
+        thread, cut to body["budget_chars"] (snapshot.py). Reads only; no wake, no watermark."""
+        self.check_session(agent, session)
+        budget = body.get("budget_chars")
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise ToolError("invalid_arguments", "budget_chars must be a non-negative integer")
+        a = db.row(self.db().execute("select * from agents where id=? and removed=0", (agent,)))
+        if a is None or a["vendor"] != "t3":
+            raise ToolError("invalid_arguments", "a snapshot is only for t3 members")
+        return snapshot.render(self.db(), self.cfg, a, str(db.workdir(a, self.ws)), budget)
 
     def hook(self, agent: str, body: dict):
         a = db.row(self.db().execute("select * from agents where id=?", (agent,)))
@@ -257,9 +287,11 @@ class Hub:
             return {"ok": True, "already": True, "canceled": [], "interrupted": []}
         with db.tx(conn):
             spared = [r[0] for r in conn.execute(
-                "select recipient from deliveries where message_id=? and state in ('queued','held','blocked')", (mid,))]
+                "select recipient from deliveries where message_id=?"
+                " and (state in ('queued','held','blocked') or (state='passive' and read_at is null))", (mid,))]
             conn.execute("update deliveries set state='canceled', updated_at=? where message_id=?"
-                         " and state in ('queued','held','blocked')", (db.now(), mid))
+                         " and (state in ('queued','held','blocked') or (state='passive' and read_at is null))",
+                         (db.now(), mid))
             turns = [r[0] for r in conn.execute(
                 "select distinct d.turn_id from deliveries d join turns t on t.id=d.turn_id"
                 " where d.message_id=? and d.state='admitted' and t.state='running'", (mid,))]
@@ -347,20 +379,26 @@ class Hub:
             raise ToolError("unknown_approval", f"no approval {body['id']}")
         if a["state"] == "decided":
             raise ToolError("invalid_arguments", f"approval {a['id']} was already decided ({a['decision']})")
-        drv = self.engine.drivers.get("opencode")
+        agent = db.row(conn.execute("select vendor from agents where id=?", (a["agent_id"],))) if a["agent_id"] else None
+        vendor = agent["vendor"] if agent else "opencode"
+        drv = self.engine.drivers.get(vendor)
         try:
-            if drv is None:
-                raise ConnectionError("no opencode driver in this hub")
+            if drv is None or not hasattr(drv, "approve"):
+                raise ConnectionError(f"no {vendor} approval driver in this hub")
             drv.approve(a["vendor_session"], a["id"], body["decision"], a["agent_id"])
         except urllib.error.HTTPError as e:
             if e.code != 404:  # a real refusal from opencode: a JSON error, never a dropped connection
-                raise ToolError("approval_failed", f"opencode answered HTTP {e.code} for approval {a['id']}")
+                raise ToolError("approval_failed", f"{vendor} answered HTTP {e.code} for approval {a['id']}")
             return self._expire_approval(conn, a)  # the request no longer exists on its side
-        except (urllib.error.URLError, ConnectionError, TimeoutError):  # its server is gone (hub or machine restart)
+        except (ApprovalGoneError, urllib.error.URLError, ConnectionError, TimeoutError):  # gone or already resolved
             return self._expire_approval(conn, a)
+        except RuntimeError as e:
+            raise ToolError("approval_failed", str(e))
         with db.tx(conn):
-            conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=?",
-                         (body["decision"], db.now(), a["id"]))
+            cur = conn.execute("update approvals set state='decided', decision=?, decided_at=? where id=?"
+                               " and state='pending'", (body["decision"], db.now(), a["id"]))
+        if cur.rowcount == 0:
+            return {"ok": True}
         who = f"the user via {via}" + (f' ("{user_said}")' if user_said else "") if via else "the user (terminal)"
         mail.notice(conn, mail.dm_id(a["agent_id"] or "unknown", config.HUMAN),
                     f"approval {a['id']} ({a['action']} {a['resources']}): {body['decision']}, decided by {who}")
@@ -377,9 +415,12 @@ class Hub:
 
     def expire_stale_approvals(self) -> int:
         """Startup: opencode serve is this hub's child, so after a restart no earlier pending permission request
-        can be answered any more. share: rows are DM share requests, not opencode's: left alone."""
+        can be answered any more. share: rows (DM share requests) and t3 rows (external T3 server outlives the hub)
+        are left alone."""
         conn = self.db()
-        rows = db.rows(conn.execute("select * from approvals where state='pending' and id not like 'share:%'"))
+        rows = db.rows(conn.execute(
+            "select * from approvals where state='pending' and id not like 'share:%'"
+            " and coalesce(agent_id, '') not in (select id from agents where vendor='t3')"))
         for a in rows:
             self._expire_approval(conn, a)
         return len(rows)
@@ -581,6 +622,10 @@ class Hub:
                 rooms.save_version(conn, self.version)
             return self.version
 
+    def _notify_relay(self) -> None:
+        with self.relay_cv:
+            self.relay_cv.notify_all()
+
     def wait_change(self, v: int, wait: float) -> int:
         """Long poll: requests notify relay_cv; engine-side changes (turns, statuses) are seen within 0.5 s."""
         deadline = time.monotonic() + wait
@@ -599,6 +644,13 @@ class Hub:
                 session: str | None, key: str | None = None) -> tuple[int, dict | None]:
         if not isinstance(body, dict):
             raise rooms.ApiError(400, "bad_request", "the body must be a JSON object")
+        if path == "/v1/operator":
+            p = rooms.principal(self.db(), self.key, self.admin, auth)
+            if p is not None and p.kind == "member":
+                raise rooms.ApiError(403, "member_forbidden", f"{path} is for sidebars, not for members")
+            if not registry.check_key(key):
+                raise rooms.ApiError(401, "bad_sidebar_key", "missing or wrong x-xmuse-sidebar key")
+            return 200, self.issue_operator(body)
         if path in ("/v1/rooms", "/v1/join"):  # local sidebars: the sidebar key; an agent's member token never works
             p = rooms.principal(self.db(), self.key, self.admin, auth)
             if p is not None and p.kind == "member":
@@ -635,13 +687,14 @@ class Hub:
         if p.kind == "member" and path != "/v1/rebind":
             self.check_bound(p.member, session)
         if path == "/v1/view":
+            rooms.room_row(conn, self.ws)
             since, wait = int(query.get("since") or 0), min(max(float(query.get("wait", 25)), 0.0), 30.0)
             v = self.view_version()
             if since == v and wait:
                 v = self.wait_change(v, wait)
             if since == v:
                 return 204, None
-            return 200, rooms.view(conn, self.cfg, self.ws, p, v)
+            return 200, rooms.view(conn, self.cfg, self.ws, p, v, state=self.state)
         if path == "/v1/timeline":
             before = query.get("before")
             return 200, rooms.timeline(conn, p.reader, int(before) if before else None, int(query.get("limit") or 50),
@@ -671,8 +724,17 @@ class Hub:
     def _via(self, p: rooms.Principal) -> str:
         if p.kind == "admin":
             return config.VIA_CLI
+        if p.member is None:
+            return f"{p.client} web" if p.client else "web"
         vendor = self.db().execute("select vendor from agents where id=?", (p.member,)).fetchone()[0]
         return f"{vendor} sidebar"
+
+    def issue_operator(self, b: dict) -> dict:
+        """POST /v1/operator (sidebar key): mint a standalone operator token (reader='human', no session takeover)."""
+        client = b.get("client")
+        if not rooms.valid_client(client):
+            raise rooms.ApiError(400, "bad_request", "operator needs client (non-empty identifier, e.g. 't3')")
+        return {"operator_token": rooms.operator_token(self.db(), self.key, None, client=client)}
 
     def _member(self, mid) -> dict:
         a = db.row(self.db().execute("select * from agents where id=? and removed=0", (mid,)))
@@ -693,6 +755,27 @@ class Hub:
         except ToolError as e:
             raise rooms.ApiError(threads.STATUS.get(e.code) or (404 if e.code.startswith("unknown_") else 400),
                                  e.code, e.message)
+
+    def act_invoke(self, p: rooms.Principal, b: dict) -> dict:
+        # A separate act fails closed against an older hub. Keep the arguments out of the timeline.
+        if p.kind != "operator" or p.client != "t3" or p.member is not None:
+            raise rooms.ApiError(403, "operator_only", "requires T3 operator")
+        a, text, to = b.get("invocation"), b.get("text"), b.get("to")
+        if not isinstance(a, dict) or not isinstance(text, str) or not isinstance(to, str):
+            raise rooms.ApiError(400, "bad_request", "invalid invocation")
+        name, target = a.get("name"), a.get("agentId")
+        prefix = {"skill": "$", "command": "/"}.get(a.get("kind")) if isinstance(a.get("kind"), str) else None
+        if (not prefix or not isinstance(name, str) or not name or not isinstance(target, str)
+                or text.split(maxsplit=1)[:1] != [prefix + name] or text != text.strip()
+                or b.get("mentions") != [target] or b.get("reply_to") is not None
+                or len(text) > self.cfg["body_limit"]):
+            raise rooms.ApiError(400, "bad_request", "requires exactly one bound member and one action")
+        binding = {k: a.get(k) for k in ("threadId", "agentId", "instanceId", "cwd", "xmuseThreadId", "sessionKey")}
+        out = mail.send(self.db(), self.cfg, config.HUMAN, to, f"@{target} · {prefix}{name}",
+                        mentions=[target], via=self._via(p), invocation={"binding": binding, "text": text,
+                        "kind": a["kind"], "name": name, "agentId": target, "xmuseThreadId": to})
+        self.engine.kick()
+        return {"id": out["id"], "thread": out["thread_id"]}
 
     def act_say(self, p: rooms.Principal, b: dict) -> dict:
         to, text, mentions = b.get("to") or "#room", b.get("text"), b.get("mentions") or []  # no to: the room (§8.4)
@@ -737,8 +820,7 @@ class Hub:
         elif aid.startswith("share:"):  # a member asks to share a user DM (approvals[].kind share)
             return self.approve_share(aid, decision)
         else:
-            if "opencode" not in self.engine.drivers:
-                raise rooms.ApiError(404, "unknown_approval", f"no approval {aid}")
+            # admin_approve resolves the driver from the request owner, including in T3-only rooms.
             return {"ok": True, **{k: v for k, v in (self.admin_approve(
                 {"id": aid, "decision": decision}, via=self._via(p)) or {}).items() if k == "expired"}}
         return {"ok": True}
@@ -768,8 +850,23 @@ class Hub:
                          ("removed:" + a["token_digest"], a["id"]))
             conn.execute("delete from operators where member_id=?", (a["id"],))
         self.engine.call(self.engine.stop, a["id"], None)
+        unbound = self._unbind_t3(a)
         rooms.notice(conn, f"{a['id']} was removed from the room")
+        if unbound:
+            rooms.notice(conn, f"{a['id']}: T3 threads left bound to the member (unbind failed): "
+                               f"{', '.join(unbound)}")
         return {"ok": True}
+
+    def _unbind_t3(self, a: dict) -> list[str]:
+        """A removed t3 member in "t3mcp" mode: its T3 threads stop being xmuse seats. Returns the ones that stayed."""
+        drv = self.engine.drivers.get("t3")
+        if a["vendor"] != "t3" or drv is None:
+            return []
+        try:
+            return drv.headless.unbind_member(a["id"])
+        except Exception as e:  # noqa: BLE001 - removing a member must not fail on T3 being down
+            log.warning("t3 unbind for %s failed: %s", a["id"], e)
+            return ["?"]
 
     def admin_remove(self, b: dict) -> dict:
         """CLI `xmuse agent remove <id>`: the room's remove act, for a member the sidebar cannot take out."""
@@ -790,6 +887,26 @@ class Hub:
 
     def act_resume(self, p: rooms.Principal, b: dict) -> dict:
         return self.admin_resume({"agent": self._member(b.get("member"))["id"]})
+
+    def act_permission(self, p: rooms.Principal, b: dict) -> dict:
+        """The user picks a T3 member's permission level (null: back to the room's). It applies from the next turn; a
+        running turn keeps the level it started with. Operator only: a member must not widen its own."""
+        a, mode = self._member(b.get("member")), b.get("mode")
+        if a["vendor"] != "t3":
+            raise rooms.ApiError(400, "bad_request", f"{a['id']} is not a T3 member: its permissions are not set here")
+        if "mode" not in b or (mode is not None and mode not in t3.RUNTIME_MODES):
+            raise rooms.ApiError(400, "bad_request", f"mode must be null or one of: {', '.join(t3.RUNTIME_MODES)}")
+        conn = self.db()
+        with db.tx(conn):
+            if mode is None:
+                conn.execute("update agents set settings=json_remove(coalesce(settings, '{}'), '$.t3_runtime_mode')"
+                             " where id=?", (a["id"],))
+            else:
+                conn.execute("update agents set settings=json_set(coalesce(settings, '{}'), '$.t3_runtime_mode', ?)"
+                             " where id=?", (mode, a["id"]))
+        mode, source = t3.runtime_mode(self.cfg, self._member(a["id"]))
+        rooms.notice(conn, f"{a['id']} 的权限等级：{mode}" + ("（跟随房间）" if source == "room" else "") + "，下一回合生效")
+        return {"ok": True, "mode": mode, "source": source}
 
     def act_transfer_host(self, p: rooms.Principal, b: dict) -> dict:
         a, conn = self._member(b.get("member")), self.db()
@@ -848,6 +965,11 @@ class Hub:
         return v
 
     def _model_ok(self, vendor: str, model: str) -> None:
+        if vendor == "t3":
+            inst, _, slug = (model or "").strip().partition("/")
+            if not inst or not slug:
+                raise rooms.ApiError(400, "bad_request", "model: a t3 member's model is <T3 provider instance>/<model>")
+            return
         if not model.strip() or vendor in ("opencode", "dsh") and "/" not in model:  # both split it at "/"
             raise rooms.ApiError(400, "bad_request", "model: a non-empty name (opencode, dsh: <provider>/<model>)")
 
@@ -1185,6 +1307,8 @@ class Hub:
                 self.engine.drivers[vendor] = DshDriver(self.engine, self.state, self.cfg)
             elif vendor == "agy":
                 self.engine.drivers[vendor] = AgyDriver(self.engine, self.state, self.cfg)
+            elif vendor == "t3":
+                self.engine.drivers[vendor] = T3Driver(self.engine, self.state, self.cfg)
         self.engine.call(add)
 
     def _token_of(self, mid: str) -> str:

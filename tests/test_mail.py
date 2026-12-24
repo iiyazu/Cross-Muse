@@ -209,11 +209,16 @@ def test_send_dedupes_across_resumed_turns(make, monkeypatch):
     assert m4["duplicate"] is True and m4["id"] == m3["id"]
 
 
-def test_wake_all_wakes_every_agent_member_but_the_sender(make):
+def test_wake_all_wakes_structured_messages_while_ordinary_group_messages_stay_passive(make):
     h = make([("claude-1", "claude"), ("claude-2", "claude"), ("claude-3", "claude")], wake="all")
     h.hub.engine.drivers["claude"].headless.bin = "/bin/true"
-    assert h.send("#g", "hello")["woken"] == ["claude-1", "claude-2", "claude-3"]
-    r = h.tool("claude-1", "xmuse_send", to="#g", body="hi all")["result"]
+    # Ordinary human and agent group messages stay passive without explicit @mentions, even under wake="all".
+    assert h.send("#g", "hello")["woken"] == []
+    assert h.send("#g", "ping @claude-2", mentions=["claude-2"])["woken"] == ["claude-2"]
+    assert h.tool("claude-1", "xmuse_send", to="#g", body="hi all")["result"]["woken"] == []
+    assert h.tool("claude-1", "xmuse_send", to="#g", body="ping @claude-3", mentions=["claude-3"])["result"]["woken"] == ["claude-3"]
+    # Structured group entries (e.g. question) keep wake="all" routing.
+    r = h.tool("claude-1", "xmuse_send", to="#g", body="which schema?", kind="question")["result"]
     assert r["woken"] == ["claude-2", "claude-3"]
 
 
@@ -274,3 +279,28 @@ def test_reply_to_the_users_message_wakes_nobody(make):
     m1 = h.send("#g", "take out the trash")["id"]
     r = h.tool("claude-2", "xmuse_send", to="#g", body="done", reply_to=m1)["result"]
     assert _wakes(h, r["id"]) == {"claude-1": 0, "claude-3": 0}
+
+
+def test_an_unaddressed_group_message_wakes_nobody_and_the_other_routes_still_do(make):
+    h = three(make)
+    for a in ("claude-1", "claude-2", "claude-3"):
+        pause(h, a)
+    for send in (lambda **k: h.send("#g", "hello", **k), lambda **k: h.tool("claude-1", "xmuse_send", to="#g",
+                                                                            body="hello", **k)["result"]):
+        out = send()
+        assert out["woken"] == [] and set(_wakes(h, out["id"]).values()) == {0}
+        assert {r["state"] for r in h.q("select state from deliveries where message_id=?", out["id"])} == {"passive"}
+    assert h.send("#g", "you", mentions=["claude-2"])["woken"] == ["claude-2"]
+    assert h.send("claude-2", "a DM")["woken"] == ["claude-2"]
+    assert h.q("select 1 from turns") == []
+
+
+def test_answers_is_an_optional_list_of_message_ids():
+    prop = tools.BY_NAME["xmuse_done"]["inputSchema"]
+    assert prop["properties"]["answers"]["items"] == {"type": "integer"} and "answers" not in prop["required"]
+    good = {"summary": "s", "next": "none", "answers": [10]}
+    assert tools.validate("xmuse_done", good) == good
+    with pytest.raises(ToolError, match=r"answers\[0\] must be a integer"):
+        tools.validate("xmuse_done", {**good, "answers": ["E10"]})
+    plain = {t["name"]: t for t in tools.tools_for({"info_layer": "off"})}  # no handoffs there, nothing to answer
+    assert "answers" not in plain["xmuse_done"]["inputSchema"]["properties"]

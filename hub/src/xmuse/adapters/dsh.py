@@ -377,7 +377,7 @@ class DshHeadless:
         self.runs.pop(spec.turn_id, None)
         sid = info.get("session") or spec.session
         if st["stop"].is_set():
-            end = TurnEnd(spec.turn_id, "interrupted", sid, total, "interrupted by hub")
+            end = TurnEnd(spec.turn_id, "interrupted", sid, total, "interrupted by hub", reply=info.get("reply"))
         elif info.get("owned"):
             end = TurnEnd(spec.turn_id, "failed", sid, total, f"session {sid} held by another dsh process "
                                                              f"({self.refusals + 1} refusals)", requeue="hold")
@@ -388,7 +388,8 @@ class DshHeadless:
         else:
             tail = spec.run_log.with_suffix(".err").read_text(encoding="utf-8")[-300:].strip() if spec.run_log.with_suffix(
                 ".err").exists() else ""
-            end = TurnEnd(spec.turn_id, "failed", sid, total, info.get("error") or f"exit {info.get('rc')}: {tail}")
+            end = TurnEnd(spec.turn_id, "failed", sid, total, info.get("error") or f"exit {info.get('rc')}: {tail}",
+                          reply=info.get("reply"))
         total.model = spec.agent["model"].split("/", 1)[1]
         self.sink.turn_ended(end)
 

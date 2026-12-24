@@ -92,11 +92,23 @@ def _to_coordinators(conn, mid: int, thread_id: str, sender: str) -> None:
                          " values(?,?,0,'passive',?)", (mid, a, db.now()))
 
 
+def t3_sessions(conn, ws) -> list[dict]:
+    """Only established native sessions; the opaque key invalidates a draft on native rotation."""
+    roster = agents(conn)
+    rows = db.rows(conn.execute(
+        "select id, agent_id, thread_id, vendor_session, native_id from sessions where state='current' and origin='hub'"
+        " and thread_id is not null and vendor_session is not null and native_id is not null"))
+    return [{"agentId": a["id"], "xmuseThreadId": s["thread_id"], "threadId": s["vendor_session"],
+             "sessionKey": hashlib.sha256(f"{s['id']}:{s['native_id']}".encode()).hexdigest(),
+             "instanceId": a["model"].split("/", 1)[0], "cwd": str(db.workdir(a, ws))}
+            for s in rows if (a := roster.get(s["agent_id"])) and a["vendor"] == "t3" and a["model"]]
+
+
 def send(conn, cfg: dict, sender: str, to: str, body: str, kind: str = "message",
          mentions: list | None = None, why: dict | None = None, idem: str | None = None, scope: str | None = None,
          supersedes: str | None = None, resolves: list | None = None, depends_on: list | None = None, via: str | None = None,
          new_members: list | None = None, notify: str | None = None, reply_to: int | None = None,
-         follows: int | None = None) -> dict:
+         follows: int | None = None, invocation: dict | None = None) -> dict:
     """Write a message and its deliveries in one transaction. Returns the message (+duplicate flag).
     `new_members`: sending to a '#group' that does not exist yet makes it a private group of these members.
     `notify` (a host's handoff): batch | now, when the assignee's result wakes the host (dispatch.py).
@@ -161,22 +173,34 @@ def send(conn, cfg: dict, sender: str, to: str, body: str, kind: str = "message"
             (thread["id"], sender, kind, body, json.dumps(why) if why else None, json.dumps(mentions),
              chain["id"], depth, turn and turn["id"], idem, db.now(), via, reply_to))
         mid = cur.lastrowid
-        # T8a H8: a user's unaddressed group message is a broadcast (DMs are not).
-        broadcast = sender == HUMAN and kind == "message" and not mentions and thread["kind"] != "dm"
+        if invocation is not None:
+            target = invocation["agentId"]
+            if (sender != HUMAN or mentions != [target] or target not in mem or thread["id"] != invocation["xmuseThreadId"]
+                    or invocation["binding"] not in t3_sessions(conn, cfg["workspace"])
+                    or roster[target]["paused"] or running_turn(conn, target)
+                    or conn.execute("select 1 from deliveries where recipient=? and state='queued' and wake=1",
+                                    (target,)).fetchone()):
+                raise ToolError("bad_target", "T3 member busy or binding changed; refresh the room")
+            invocation["nativeId"] = conn.execute(
+                "select native_id from sessions where agent_id=? and thread_id=? and state='current'",
+                (target, thread["id"])).fetchone()[0]
+            conn.execute("insert into t3_invocations values(?,?)", (mid, json.dumps(invocation)))
+        # Ordinary human and agent group messages default to passive delivery; only explicit @mentions wake targets.
+        # Structured actions (handoff, question, decision/supersedes, review_request, DM, reply_to) keep their routing.
+        ordinary_group = kind == "message" and thread["kind"] != "dm"
         if thread["kind"] == "dm":
             wake = {to} & set(roster)
-        elif broadcast:
-            # A broadcast wakes every agent member of the group (host included).
-            # A desktop host is never woken by the hub itself; it keeps a wake delivery the mod picks up.
-            wake = set(mem) & set(roster)
+        elif ordinary_group:
+            wake = set(mentions) & set(roster)
         elif cfg["wake"] == "all":
             wake = set(mem) & set(roster)
         else:
             wake = (set(mentions) | ({thread["owner"]} if thread["owner"] else set())) & set(roster)
-        wake |= _routed(conn, sender, kind, supersedes, resolves) & set(mem) & set(roster)
+        if not ordinary_group:
+            wake |= _routed(conn, sender, kind, supersedes, resolves) & set(mem) & set(roster)
         wake.discard(sender)
         wake.discard(via)  # the relaying coordinator is not a recipient of its own message
-        routed = None if broadcast \
+        routed = None if ordinary_group \
             else dispatch.route(conn, sender, via, kind, thread, mentions)  # the user's unaddressed words: host only
         if routed:
             wake = {routed}
@@ -188,13 +212,16 @@ def send(conn, cfg: dict, sender: str, to: str, body: str, kind: str = "message"
                          (json.dumps(sorted(picked)), route.reason(picked), mid))
         if orig is not None:
             wake |= _reply_wake(conn, sender, orig)  # a reply also wakes whoever it answers
+        if invocation is not None:
+            wake, routed, mem = {target}, None, [target]  # no owner, broadcast, or passive copies
         for r in mem:
             if r in (sender, HUMAN, via) or r not in roster:
                 continue
             state = "passive" if r not in wake else ("queued" if chain["state"] == "open" else "held")
             conn.execute("insert into deliveries(message_id, recipient, wake, state, updated_at)"
                          " values(?,?,?,?,?)", (mid, r, int(r in wake), state, db.now()))
-        _to_coordinators(conn, mid, thread["id"], sender)
+        if invocation is None:
+            _to_coordinators(conn, mid, thread["id"], sender)
         if kind in ("question", "handoff") and sender in roster:  # T3: hint a holder of a related user DM (no wake)
             share.suggest(conn, mid, sender, " ".join([body, *map(str, (why or {}).values())]))
         if kind in DECLARE:
@@ -291,14 +318,19 @@ def _chain(conn, cfg, sender, thread_id, turn, follows=None) -> tuple[dict, int]
     return db.row(conn.execute("select * from chains where id=?", (cur.lastrowid,))), 0
 
 
-def notice(conn, thread_id: str, body: str, chain_id: int | None = None) -> None:
-    """A hub notice in a thread: visible in `xmuse log` and inboxes, never wakes anyone."""
+def notice(conn, thread_id: str, body: str, chain_id: int | None = None, idem: str | None = None) -> None:
+    """A hub notice in a thread: visible in `xmuse log` and inboxes, never wakes anyone. With `idem` it is
+    posted once: a later notice under the same key is dropped."""
     with db.tx(conn):
+        if idem is not None and conn.execute("select 1 from messages where sender=? and idem_key=?",
+                                             (HUB, idem)).fetchone():
+            return
         if chain_id is None:
             chain_id = conn.execute("insert into chains(thread_id, origin, state, max_wakes, max_tokens, created_at)"
                                     " values(?,?,?,?,?,?)", (thread_id, "hub", "stopped", 0, 0, db.now())).lastrowid
-        mid = conn.execute("insert into messages(thread_id, sender, kind, body, chain_id, created_at)"
-                           " values(?,?,?,?,?,?)", (thread_id, HUB, "notice", body, chain_id, db.now())).lastrowid
+        mid = conn.execute("insert into messages(thread_id, sender, kind, body, chain_id, idem_key, created_at)"
+                           " values(?,?,?,?,?,?,?)", (thread_id, HUB, "notice", body, chain_id, idem,
+                                                      db.now())).lastrowid
         for a in db.rows(conn.execute("select id, settings from agents order by id")):
             # the coordinator relays approvals/pauses to the user; never woken; private groups: members only
             if db.settings(a).get("desktop") and threads.can_see(conn, a["id"], thread_id):
@@ -307,8 +339,10 @@ def notice(conn, thread_id: str, body: str, chain_id: int | None = None) -> None
 
 
 def inbox(conn, agent_id: str, unread_only: bool = True) -> list[dict]:
+    # A dependency-blocked handoff is visible in thread history, but is not a delivery yet.
+    # An early read followed by a reply (or an ack by id) would suppress the wake in Engine._admit.
     q = ("select d.id did, d.wake, d.read_at, m.* from deliveries d join messages m on m.id=d.message_id"
-         " where d.recipient=? and d.acked_at is null and d.state != 'canceled'"
+         " where d.recipient=? and d.acked_at is null and d.state not in ('blocked','canceled')"
          + (" and d.read_at is null" if unread_only else "") + " order by d.wake desc, m.id")
     rs = db.rows(conn.execute(q, (agent_id,)))
     with db.tx(conn):
@@ -318,9 +352,10 @@ def inbox(conn, agent_id: str, unread_only: bool = True) -> list[dict]:
 
 
 def pending(conn, agent_id: str) -> dict:
-    """Unread deliveries (what  would return) and how many of them mention the agent. Read-only."""
+    """Unread inbox deliveries and how many of them mention the agent. Read-only."""
     rs = conn.execute("select m.mentions from deliveries d join messages m on m.id=d.message_id"
-                      " where d.recipient=? and d.acked_at is null and d.read_at is null and d.state != 'canceled'",
+                      " where d.recipient=? and d.acked_at is null and d.read_at is null"
+                      " and d.state not in ('blocked','canceled')",
                       (agent_id,)).fetchall()
     return {"pending": len(rs), "mentions": sum(agent_id in json.loads(r[0]) for r in rs)}
 
@@ -330,22 +365,29 @@ def ack(conn, agent_id: str, ids: list[int], outcome: str | None) -> int:
         n = 0
         for mid in ids:
             n += conn.execute("update deliveries set acked_at=?, outcome=?, read_at=coalesce(read_at, ?)"
-                              " where recipient=? and message_id=?",
+                              " where recipient=? and message_id=? and state != 'blocked'",
                               (db.now(), outcome, db.now(), agent_id, mid)).rowcount
         return n
 
 
-def thread(conn, member: str, thread_id: str, query: str | None = None, limit: int = 20) -> dict:
+def thread(conn, member: str, thread_id: str, query: str | None = None, limit: int = 20,
+           before: int | None = None) -> dict:
     desk = (member in _desktop_agents(conn) and HUMAN in members(conn, thread_id)  # the user's interface reads the user's threads
             and not threads.is_private(conn, thread_id))
     if member != HUMAN and not desk and member not in members(conn, thread_id):
         mine = [r[0] for r in conn.execute("select thread_id from thread_members where member=?", (member,))]
         raise ToolError("unknown_thread", f"id must be one of your threads: {', '.join(mine) or '(none)'}")
-    sql, args = "select * from messages where thread_id=?", [thread_id]
+    limit = max(1, min(int(limit), 200))
+    sql, args = "select * from messages where thread_id=? and retracted_at is null", [thread_id]
+    if before is not None:
+        sql, args = sql + " and id < ?", args + [int(before)]
     if query:
         sql, args = sql + " and body like ?", args + [f"%{query}%"]
-    rs = db.rows(conn.execute(sql + " order by id desc limit ?", (*args, limit)))
-    return {"thread": thread_id, "members": members(conn, thread_id), "messages": [_public(r) for r in reversed(rs)]}
+    rs = db.rows(conn.execute(sql + " order by id desc limit ?", (*args, limit + 1)))
+    has_more = len(rs) > limit
+    rs = rs[:limit]
+    return {"thread": thread_id, "members": members(conn, thread_id), "messages": [_public(r) for r in reversed(rs)],
+            "has_more": has_more, "oldest_id": rs[-1]["id"] if rs else None}
 
 
 def whoami(conn, agent_id: str, workspace: str) -> dict:
@@ -364,15 +406,18 @@ def whoami(conn, agent_id: str, workspace: str) -> dict:
 DONE_NOTE = "Recorded. Your exit check is done: do not call xmuse_done again this turn; end now."
 RELABEL_NOTE = (" The hub relabelled the outcome so the user or host reviews it; that is not an error and needs nothing"
                 " more from you.")
-UNCHECKED_NOTE = " Your evidence could not be checked here (no readable log for your vendor); that is not an error."
+UNCHECKED_NOTE = " Your evidence could not be checked here (no readable log or result); that is not an error."
 
 
 def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = None, stage: str | None = None,
-         outcome: str | None = None, evidence: list | None = None, cfg: dict | None = None) -> dict:
+         outcome: str | None = None, evidence: list | None = None, cfg: dict | None = None,
+         answers: list | None = None) -> dict:
     """Exit check: record it on the running turn and post it to the chain's thread. It wakes no one, except that a
     result for the room's host reaches the host by its outcome label (dispatch.on_done). `stage`: the
     plan-split-integrate phase this ends (preset.py reads it from messages.stage). `evidence` is checked against the
-    turn's log and stored with the message; an unverified claim makes the hub relabel the done blocked. With `cfg`
+    turn's log and stored with the message; a contradicted claim makes the hub relabel the done blocked. `answers`: the
+    handoffs this hands back (dispatch.answering). A done that must name them, or whose diff has no edit event, raises
+    before anything is written: the corrected call is still this turn's first final one. With `cfg`
     (review_gate on), a finished task (next none, outcome completed) is handed to the room's reviewer (evidence.py)."""
     turn = running_turn(conn, agent_id)
     evidence = evidence or None
@@ -396,8 +441,14 @@ def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = No
                     except ToolError:  # e.g. supersedes an entry the first call already replaced
                         pass
             eids = [r[0] for r in conn.execute("select id from entries where refs=? order by id", (json.dumps([dup["id"]]),))]
+            back = [r[0] for r in conn.execute("select message_id from handoff_returns where result_id=? order by"
+                                               " message_id", (dup["id"],))]  # as first recorded, whatever this call says
             return {"recorded": True, "thread": dup["thread_id"], "duplicate": True, "note": DONE_NOTE,
+                    **({"answers": back} if back else {}),
                     **({"entries": [f"E{i}" for i in eids]} if eids else {})}
+        if verdict:
+            ev.require_edits(verdict[1])
+        answers = dispatch.answering(conn, agent_id, turn, answers, final=outcome != "progress")
         if turn is None or turn["chain_id"] is None:
             tid = dm_id(agent_id, HUMAN)
             if conn.execute("select 1 from threads where id=?", (tid,)).fetchone() is None:
@@ -421,14 +472,18 @@ def done(conn, agent_id: str, summary: str, nxt: str, declares: list | None = No
             align.release(conn)
         if verdict:
             ev.record(conn, mid, evidence, *verdict)
-        labelled = dispatch.on_done(conn, cfg, mid, agent_id, nxt, outcome, declares, *(verdict or (None, None)))
+        labelled = dispatch.on_done(conn, cfg, mid, agent_id, nxt, outcome, declares, *(verdict or (None, None)),
+                                    answers=answers)
+        if turn is not None:
+            dispatch.keep_queued(conn, agent_id)
         final = conn.execute("select outcome from messages where id=?", (mid,)).fetchone()[0]
     # only finished work goes to review: a done the member or the hub labelled otherwise is not finished
     reviewer = cfg and final == "completed" and ev.request_review(conn, cfg, agent_id, mid, summary, nxt)
     note = DONE_NOTE + (RELABEL_NOTE if labelled.get("outcome_by") == "hub" else "") + (
-        UNCHECKED_NOTE if verdict and verdict[1] == [ev.UNAVAILABLE] else "")
+        UNCHECKED_NOTE if verdict and verdict[1] and not ev.contradicted(verdict[1]) else "")
     return {"recorded": True, "note": note,
             "thread": tid, **({"entries": [f"E{i}" for i in eids]} if eids else {}),
+            **({"answers": answers} if answers and final != "progress" else {}),
             **({"evidence_status": verdict[0], "evidence_problems": verdict[1]} if verdict else {}),
             **({"review": reviewer} if reviewer else {}), **labelled}
 
